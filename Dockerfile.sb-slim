@@ -1,0 +1,27 @@
+# sb-slim: 精简透明代理镜像（tproxy -> shadowsocks，无路由/DNS/规则集）
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS builder
+LABEL maintainer="flyzstu <flyzstu@gmail.com>"
+LABEL org.opencontainers.image.title="sb-slim"
+LABEL org.opencontainers.image.source="https://github.com/flyzstu/xhttp-box"
+COPY . /go/src/github.com/sagernet/sing-box
+WORKDIR /go/src/github.com/sagernet/sing-box
+ARG TARGETOS TARGETARCH
+ARG GOPROXY=""
+ENV GOPROXY ${GOPROXY}
+ENV CGO_ENABLED=0
+ENV GOOS=$TARGETOS
+ENV GOARCH=$TARGETARCH
+RUN set -ex \
+    && apk add git build-base \
+    && go build -v -trimpath \
+        -o /go/bin/sb-slim \
+        -ldflags "-s -w -buildid=" \
+        ./cmd/sb-slim
+FROM --platform=$TARGETPLATFORM alpine AS dist
+LABEL maintainer="flyzstu <flyzstu@gmail.com>"
+LABEL org.opencontainers.image.title="sb-slim"
+LABEL org.opencontainers.image.source="https://github.com/flyzstu/xhttp-box"
+RUN set -ex \
+    && apk add --no-cache --upgrade ca-certificates tzdata
+COPY --from=builder /go/bin/sb-slim /usr/local/bin/sb-slim
+ENTRYPOINT ["sb-slim"]
