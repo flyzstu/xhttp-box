@@ -23,6 +23,8 @@ import (
 const (
 	udpTimeout = 60 * time.Second
 	udpBufSize = 65535
+	// AEAD salt(32) + socksaddr 头部上限（域名形式最长），写隧道前预留的前置空间。
+	udpHeaderReserve = 320
 )
 
 // provider 返回当前生效的 ss 方法与服务器（SIGHUP 热更后可能变化）。
@@ -77,6 +79,9 @@ func (nat *udpNAT) relay(client, dest M.Socksaddr, payload []byte) error {
 	}
 	buffer := buf.NewPacket()
 	defer buffer.Release()
+	// shadowsocks2 的 WritePacket 会 ExtendHeader 前置 salt+目的地址头部，
+	// payload 必须自带前置余量（NewPacket 起始 offset 为 0，直接写必溢出）。
+	buffer.Resize(udpHeaderReserve, 0)
 	if _, err := buffer.Write(payload); err != nil {
 		return err
 	}
@@ -113,6 +118,12 @@ func (s *udpSession) flow(get provider, dest, client M.Socksaddr) (*udpFlow, err
 // relayBack 从 ss 隧道读回复，经绑定 dest 的透明 socket 写回 client。
 // 退出时从会话拆除本流，下一个包自动重建。
 func relayBack(f *udpFlow, sess *udpSession, dest, client M.Socksaddr) {
+	// 单流异常不拖垮整个进程：记录并退出本 goroutine，下个包自动重建流。
+	defer func() {
+		if r := recover(); r != nil {
+			log.Println("udp relayBack panic: ", r)
+		}
+	}()
 	defer func() {
 		sess.mu.Lock()
 		if cur, ok := sess.flows[dest]; ok && cur == f {

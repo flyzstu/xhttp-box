@@ -139,6 +139,11 @@ func acceptLoop(ln net.Listener) {
 }
 
 func handleTCP(client net.Conn) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Println("tcp relay panic: ", r)
+		}
+	}()
 	defer client.Close()
 	st := cur.Load()
 	// TPROXY 下 LocalAddr 即原始目的地址（内核保留，未被改写）。
@@ -169,9 +174,16 @@ func udpLoop(conn *net.UDPConn, nat *udpNAT) {
 		}
 		client := M.SocksaddrFromNetIP(srcAddrPort)
 		dest := M.SocksaddrFromNetIP(origDst)
-		if err := nat.relay(client, dest, data[:n]); err != nil {
-			log.Println("udp relay ", client, "->", dest, ": ", err)
-		}
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					log.Println("udp relay panic ", client, "->", dest, ": ", r)
+				}
+			}()
+			if err := nat.relay(client, dest, data[:n]); err != nil {
+				log.Println("udp relay ", client, "->", dest, ": ", err)
+			}
+		}()
 	}
 }
 
