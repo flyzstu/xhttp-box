@@ -1,16 +1,20 @@
-// P1 UDP NAT：tproxy UDP 入站 → shadowsocks PacketConn 中继。
-// 语义与 sing-box tun.UDPNat 一致：按 client src 建会话，
-// 每会话按目的地址分 ss PacketConn，空闲超时回收。
+// UDP NAT：tproxy UDP 入站 → shadowsocks PacketConn 中继。
+//
+// 按 client src 建会话，每 (client, dest) 一条流：ss PacketConn 出隧道 +
+// 绑定在原始目的地址上的透明回包 socket（TPROXY 语义要求回包源地址 =
+// 原始目的地址，否则客户端 socket 匹配不上会丢包）。空闲超时由 gcLoop
+// 回收；relay goroutine 退出时拆除对应流，下一个包自动重建。
 package main
 
 import (
-	"syscall"
+	"context"
 	"log"
 	"net"
 	"sync"
 	"time"
 
-	"github.com/sagernet/sing-shadowsocks2"
+	boxredir "github.com/sagernet/sing-box/common/redir"
+	shadowsocks "github.com/sagernet/sing-shadowsocks2"
 	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -21,71 +25,115 @@ const (
 	udpBufSize = 65535
 )
 
-// udpSession 一条 client 会话；内部按目的地址分 ss PacketConn。
+// provider 返回当前生效的 ss 方法与服务器（SIGHUP 热更后可能变化）。
+type provider func() (shadowsocks.Method, string)
+
+// udpFlow 一条 (client, dest) 流。
+type udpFlow struct {
+	ss N.NetPacketConn // ss 隧道，按 dest 封装 UDP 包
+	wb *net.UDPConn    // 绑定 dest 的透明 socket，回包给 client
+}
+
+// udpSession 一条 client 会话。
 type udpSession struct {
-	mu         sync.Mutex
-	packetConn map[M.Socksaddr]N.NetPacketConn
-	lastSeen   time.Time
+	mu       sync.Mutex
+	flows    map[M.Socksaddr]*udpFlow
+	lastSeen time.Time
 }
 
 // udpNAT 管理所有 client 会话。
 type udpNAT struct {
 	mu      sync.Mutex
 	table   map[M.Socksaddr]*udpSession
-	method  shadowsocks.Method
-	server  string
+	get     provider
 	timeout time.Duration
 }
 
-func newUDPNAT(method shadowsocks.Method, server string, timeout time.Duration) *udpNAT {
+func newUDPNAT(get provider) *udpNAT {
 	return &udpNAT{
 		table:   make(map[M.Socksaddr]*udpSession),
-		method:  method,
-		server:  server,
-		timeout: timeout,
+		get:     get,
+		timeout: udpTimeout,
 	}
 }
 
-// getOrCreate 取（或建）(client,dest) 的 ss PacketConn。
-func (nat *udpNAT) getOrCreate(src M.Socksaddr, dest M.Socksaddr) (N.NetPacketConn, error) {
+func (nat *udpNAT) session(src M.Socksaddr) *udpSession {
 	nat.mu.Lock()
-	session, ok := nat.table[src]
+	defer nat.mu.Unlock()
+	sess, ok := nat.table[src]
 	if !ok {
-		session = &udpSession{packetConn: make(map[M.Socksaddr]N.NetPacketConn), lastSeen: time.Now()}
-		nat.table[src] = session
+		sess = &udpSession{flows: make(map[M.Socksaddr]*udpFlow), lastSeen: time.Now()}
+		nat.table[src] = sess
 	}
-	nat.mu.Unlock()
+	return sess
+}
 
-	session.mu.Lock()
-	defer session.mu.Unlock()
-	session.lastSeen = time.Now()
-	if conn, ok := session.packetConn[dest]; ok {
-		return conn, nil
+// relay 把一个入站包送进 ss 隧道（按需建流）。
+func (nat *udpNAT) relay(client, dest M.Socksaddr, payload []byte) error {
+	sess := nat.session(client)
+	f, err := sess.flow(nat.get, dest, client)
+	if err != nil {
+		return err
 	}
-	outConn, err := net.Dial("udp", nat.server)
+	buffer := buf.NewPacket()
+	defer buffer.Release()
+	if _, err := buffer.Write(payload); err != nil {
+		return err
+	}
+	return f.ss.WritePacket(buffer, dest)
+}
+
+// flow 取（或建）(client, dest) 的流并启动回包 goroutine。
+func (s *udpSession) flow(get provider, dest, client M.Socksaddr) (*udpFlow, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lastSeen = time.Now()
+	if f, ok := s.flows[dest]; ok {
+		return f, nil
+	}
+	method, server := get()
+	outConn, err := net.Dial("udp", server)
 	if err != nil {
 		return nil, err
 	}
-	packetConn := nat.method.DialPacketConn(outConn)
-	session.packetConn[dest] = packetConn
-	log.Println("udp nat new session:", src, "->", dest)
-	return packetConn, nil
+	ssConn := method.DialPacketConn(outConn)
+	lc := net.ListenConfig{Control: boxredir.TProxyWriteBack()}
+	wb, err := lc.ListenPacket(context.Background(), "udp", dest.String())
+	if err != nil {
+		_ = ssConn.Close()
+		return nil, err
+	}
+	f := &udpFlow{ss: ssConn, wb: wb.(*net.UDPConn)}
+	s.flows[dest] = f
+	go relayBack(f, s, dest, client)
+	log.Println("udp nat new flow: ", client, "->", dest)
+	return f, nil
 }
 
-// relayBack 从 ss PacketConn 读回复，写回 client 源地址。
-func (nat *udpNAT) relayBack(clientSrc M.Socksaddr, socket *net.UDPConn, packetConn N.NetPacketConn) {
-	buffer := buf.NewSize(udpBufSize)
-	defer buffer.Release()
+// relayBack 从 ss 隧道读回复，经绑定 dest 的透明 socket 写回 client。
+// 退出时从会话拆除本流，下一个包自动重建。
+func relayBack(f *udpFlow, sess *udpSession, dest, client M.Socksaddr) {
+	defer func() {
+		sess.mu.Lock()
+		if cur, ok := sess.flows[dest]; ok && cur == f {
+			delete(sess.flows, dest)
+		}
+		sess.mu.Unlock()
+		_ = f.ss.Close()
+		_ = f.wb.Close()
+	}()
 	for {
-		destination, err := packetConn.ReadPacket(buffer)
+		buffer := buf.NewPacket()
+		_, err := f.ss.ReadPacket(buffer)
+		if err != nil {
+			buffer.Release()
+			return
+		}
+		_, err = f.wb.WriteToUDP(buffer.Bytes(), client.UDPAddr())
+		buffer.Release()
 		if err != nil {
 			return
 		}
-		udpAddr := &net.UDPAddr{IP: clientSrc.Addr.AsSlice(), Port: int(clientSrc.Port)}
-		if _, err := socket.WriteToUDP(buffer.Bytes(), udpAddr); err != nil {
-			return
-		}
-		_ = destination
 	}
 }
 
@@ -94,27 +142,21 @@ func (nat *udpNAT) gcLoop() {
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
 	for range ticker.C {
+		now := time.Now()
 		nat.mu.Lock()
-		for src, session := range nat.table {
-			session.mu.Lock()
-			idle := time.Since(session.lastSeen)
-			if idle > nat.timeout {
-				for _, conn := range session.packetConn {
-					conn.Close()
+		for src, sess := range nat.table {
+			sess.mu.Lock()
+			if now.Sub(sess.lastSeen) > nat.timeout {
+				for dest, f := range sess.flows {
+					_ = f.ss.Close()
+					_ = f.wb.Close()
+					delete(sess.flows, dest)
 				}
 				delete(nat.table, src)
-				log.Println("udp nat expired:", src)
+				log.Println("udp nat expired: ", src)
 			}
-			session.mu.Unlock()
+			sess.mu.Unlock()
 		}
 		nat.mu.Unlock()
 	}
-}
-
-// isPermanentErr 判断错误是否为 socket 永久关闭。
-func isPermanentErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	return err == syscall.EBADF || err == syscall.EINVAL
 }
