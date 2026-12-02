@@ -137,8 +137,15 @@ func (f *defaultFactory) Close() error {
 	var writer io.Closer
 	if f.file != nil {
 		writer = f.file
-	} else if closer, ok := f.writer.(io.Closer); ok {
+	} else if closer, ok := f.writer.(io.Closer); ok && f.writer != os.Stderr && f.writer != os.Stdout {
+		// Never close os.Stderr/os.Stdout: they are process-shared. Closing
+		// them lets the next open() (e.g. the cachefile) claim fd 2, after
+		// which every subsequent log write is lost for the process lifetime
+		// (observed: logs died permanently after the first SIGHUP reload).
 		writer = closer
+	}
+	if writer == nil {
+		return nil
 	}
 	return common.Close(
 		writer,
