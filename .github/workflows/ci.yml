@@ -11,6 +11,8 @@ on:
       - main
     paths-ignore:
       - '**.md'
+  schedule:
+    - cron: '17 2 * * 1'
   workflow_dispatch:
 
 permissions:
@@ -73,3 +75,26 @@ jobs:
           -tags "$BUILD_TAGS"
           -ldflags "$LDFLAGS"
           ./cmd/sing-box
+
+  xhttp:
+    name: XHTTP lifecycle
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.4'
+          cache: true
+
+      - name: Lifecycle tests with race detection
+        run: >-
+          go test -race -count=1 ./transport/v2rayxhttp
+          -run '^Test(TransportLongLivedConnections|ServerSessionReordersDelayedPackets|PacketUpReordersDelayedHTTPRequests|ServerSessionExpiryReclaimsOrphan|TransportResourceCleanup)$'
+
+      # The default (untagged) build also covers tests gated on `!with_quic`
+      # and `!with_utls`; the tagged variants already run in `test`.
+      - name: Transport tests
+        run: go test -count=1 ./transport/v2rayxhttp

@@ -14,7 +14,7 @@ published by this repository use the `xhttp-box` name. See
 [NOTICE.md](NOTICE.md) for the complete project identity statement.
 
 [![Release](https://img.shields.io/github/v/release/flyzstu/xhttp-box?display_name=tag)](https://github.com/flyzstu/xhttp-box/releases)
-[![XHTTP Lifecycle](https://github.com/flyzstu/xhttp-box/actions/workflows/xhttp-lifecycle.yml/badge.svg?branch=main)](https://github.com/flyzstu/xhttp-box/actions/workflows/xhttp-lifecycle.yml)
+[![CI](https://github.com/flyzstu/xhttp-box/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/flyzstu/xhttp-box/actions/workflows/ci.yml)
 [![License](https://img.shields.io/github/license/flyzstu/xhttp-box)](LICENSE)
 
 ## Why this project?
@@ -22,7 +22,7 @@ published by this repository use the `xhttp-box` name. See
 xhttp-box adds an Xray-compatible XHTTP transport to the sing-box codebase.
 It includes client and server implementations, bidirectional Xray-core
 interoperability tests, lifecycle and race testing, and downloadable
-development builds. The fork also ports the upstream MASQUE
+release builds. The fork also ports the upstream MASQUE
 (RFC 9484 CONNECT-IP) endpoints and migrates the `http` and `mixed`
 protocols onto the unified `transport/http` stack.
 
@@ -138,25 +138,22 @@ unified `transport/http` stack.
 
 ## Automation
 
-The [upstream synchronization workflow](.github/workflows/upstream-sync.yml)
-checks SagerNet/sing-box release tags every day at 04:43 Asia/Shanghai. It
-exits when the latest upstream tag is already contained in `main`;
-otherwise it attempts a normal Git merge, runs the focused XHTTP tests, and
-opens a draft pull request. Copilot CLI is invoked only when the merge has
-conflicts or the focused tests fail.
+Two workflows live in `.github/workflows/`.
 
-To verify Copilot access without changing the repository, run **Sync Upstream
-Releases** manually with **copilot_smoke_test** enabled. The smoke test makes
-one minimal Copilot request using the workflow `GITHUB_TOKEN` and fails if the
-repository or account policy does not grant `copilot-requests: write`.
+[CI](.github/workflows/ci.yml) runs on every push and pull request targeting
+`main`, weekly on Monday, and on manual dispatch: branding check,
+`golangci-lint`, the full `go test ./...` suite with the release build tags
+(under `sudo` for the TUN tests), a build of `cmd/sing-box`, and an XHTTP job
+with the race-detected lifecycle tests plus the untagged transport run.
 
 Maintainers can publish a version from the current `main` head with the
 [versioned release workflow](.github/workflows/release.yml). Run **Publish
 Versioned Release**, enter a version such as `0.2.0`, and optionally mark it as
 a prerelease. The workflow rejects duplicate or malformed versions, runs the
-XHTTP test matrix, builds Linux and Windows archives plus an Alpine package,
-generates `SHA256SUMS`, publishes a same-name GitHub Release, and publishes a
-versioned GHCR image. Stable releases also update the `latest` container tag.
+XHTTP test matrix, builds Linux, Android, and Windows archives plus an Alpine
+package, generates `SHA256SUMS`, publishes a same-name GitHub Release, and
+publishes a versioned GHCR image. Stable releases also update the `latest`
+container tag.
 
 ## Project status and upstream base
 
