@@ -3,7 +3,7 @@ name: Build and Publish Container Image
 on:
   push:
     branches:
-      - dev-next
+      - main
     paths-ignore:
       - '**.md'
   workflow_dispatch:

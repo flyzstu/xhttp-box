@@ -29,10 +29,10 @@ jobs:
       release_title: ${{ steps.version.outputs.release_title }}
       target_sha: ${{ steps.target.outputs.target_sha }}
     steps:
-      - name: Checkout dev-next
+      - name: Checkout main
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5
         with:
-          ref: dev-next
+          ref: main
           fetch-depth: 0
 
       - name: Validate version
