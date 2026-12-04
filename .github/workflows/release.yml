@@ -13,6 +13,9 @@ on:
         default: false
         type: boolean
 
+permissions:
+  contents: read
+
 concurrency:
   group: versioned-release-${{ inputs.version }}
   cancel-in-progress: false
@@ -21,8 +24,6 @@ jobs:
   validate:
     name: Validate release
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
     outputs:
       version: ${{ steps.version.outputs.version }}
       release_tag: ${{ steps.version.outputs.release_tag }}
@@ -45,9 +46,11 @@ jobs:
             echo "Version must look like 0.2.0 or 0.2.0-rc.1: $VERSION" >&2
             exit 1
           fi
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "release_tag=v$VERSION" >> "$GITHUB_OUTPUT"
-          echo "release_title=xhttp-box v$VERSION" >> "$GITHUB_OUTPUT"
+          {
+            echo "version=$VERSION"
+            echo "release_tag=v$VERSION"
+            echo "release_title=xhttp-box v$VERSION"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Reject an existing tag or release
         env:
@@ -89,8 +92,6 @@ jobs:
     name: Build ${{ matrix.os }}-${{ matrix.arch }}
     needs: validate
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -98,6 +99,11 @@ jobs:
           - { os: linux, arch: amd64, extension: tar.gz }
           - { os: android, arch: arm64, extension: tar.gz }
           - { os: windows, arch: amd64, extension: zip }
+    env:
+      VERSION: ${{ needs.validate.outputs.version }}
+      TARGET_OS: ${{ matrix.os }}
+      TARGET_ARCH: ${{ matrix.arch }}
+      EXTENSION: ${{ matrix.extension }}
     steps:
       - name: Checkout release target
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5
@@ -116,7 +122,6 @@ jobs:
           CGO_ENABLED: '0'
           GOOS: ${{ matrix.os }}
           GOARCH: ${{ matrix.arch }}
-          VERSION: ${{ needs.validate.outputs.version }}
         run: |
           set -euo pipefail
           mkdir -p dist
@@ -135,8 +140,6 @@ jobs:
 
       - name: Package Alpine APK
         if: matrix.os == 'linux'
-        env:
-          VERSION: ${{ needs.validate.outputs.version }}
         run: |
           set -euo pipefail
           .github/build_alpine_apk.sh \
@@ -146,17 +149,11 @@ jobs:
             "dist/xhttp-box-$VERSION-linux-x86_64.apk"
 
       - name: Archive
-        env:
-          VERSION: ${{ needs.validate.outputs.version }}
-          TARGET_OS: ${{ matrix.os }}
-          TARGET_ARCH: ${{ matrix.arch }}
-          EXTENSION: ${{ matrix.extension }}
         run: |
           set -euo pipefail
           name="xhttp-box-$VERSION-$TARGET_OS-$TARGET_ARCH"
           mkdir -p "dist/$name"
-          cp LICENSE "dist/$name/"
-          cp NOTICE.md "dist/$name/"
+          cp LICENSE NOTICE.md "dist/$name/"
           cp "dist/xhttp-box${{ matrix.os == 'windows' && '.exe' || '' }}" "dist/$name/"
           if [[ "$EXTENSION" == "zip" ]]; then
             (cd dist && zip -qr "$name.zip" "$name")
@@ -175,12 +172,18 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs:
-      - validate
-      - build
+    needs: [validate, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.validate.outputs.version }}
+      RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
+      RELEASE_TITLE: ${{ needs.validate.outputs.release_title }}
+      TARGET_SHA: ${{ needs.validate.outputs.target_sha }}
+      PRERELEASE: ${{ inputs.prerelease }}
     steps:
       - name: Download release assets
         uses: actions/download-artifact@v5
@@ -189,8 +192,6 @@ jobs:
           merge-multiple: true
 
       - name: Validate release asset names
-        env:
-          VERSION: ${{ needs.validate.outputs.version }}
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -214,51 +215,33 @@ jobs:
       - name: Generate checksums
         run: |
           set -euo pipefail
-          checksum_file=$(mktemp)
-          (
-            cd dist
-            find . -maxdepth 1 -type f ! -name SHA256SUMS -print0 \
-              | sort -z \
-              | xargs -0 sha256sum
-          ) > "$checksum_file"
-          mv "$checksum_file" dist/SHA256SUMS
+          (cd dist && sha256sum -- * > SHA256SUMS)
 
       - name: Create release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          VERSION: ${{ needs.validate.outputs.version }}
-          RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
-          RELEASE_TITLE: ${{ needs.validate.outputs.release_title }}
-          TARGET_SHA: ${{ needs.validate.outputs.target_sha }}
-          PRERELEASE: ${{ inputs.prerelease }}
         run: |
           set -euo pipefail
-          release_flags=()
+          release_flags=(--latest)
           if [[ "$PRERELEASE" == "true" ]]; then
-            release_flags+=(--prerelease)
-          else
-            release_flags+=(--latest)
+            release_flags=(--prerelease)
           fi
-
           gh release create "$RELEASE_TAG" dist/* \
             --target "$TARGET_SHA" \
             --title "$RELEASE_TITLE" \
             --generate-notes \
             "${release_flags[@]}"
-
           echo "Published https://github.com/${GITHUB_REPOSITORY}/releases/tag/$RELEASE_TAG" \
             >> "$GITHUB_STEP_SUMMARY"
 
   container:
     name: Publish container image
-    needs:
-      - validate
-      - publish
+    needs: [validate, publish]
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}
+      VERSION: ${{ needs.validate.outputs.version }}
     steps:
       - name: Checkout release target
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5
@@ -276,12 +259,12 @@ jobs:
           password: ${{ github.token }}
 
       - name: Generate image metadata
-        id: metadata
+        id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: ${{ env.IMAGE }}
           tags: |
-            type=raw,value=${{ needs.validate.outputs.version }}
+            type=raw,value=${{ env.VERSION }}
             type=raw,value=latest,enable=${{ !inputs.prerelease }}
 
       - name: Build and publish image
@@ -291,7 +274,7 @@ jobs:
           file: Dockerfile
           push: true
           platforms: linux/amd64
-          tags: ${{ steps.metadata.outputs.tags }}
-          labels: ${{ steps.metadata.outputs.labels }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
           build-args: |
-            VERSION=${{ needs.validate.outputs.version }}
+            VERSION=${{ env.VERSION }}
