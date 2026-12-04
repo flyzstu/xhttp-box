@@ -3,7 +3,7 @@ name: Publish Development Builds
 on:
   push:
     branches:
-      - dev-next
+      - main
     paths-ignore:
       - '**.md'
 
