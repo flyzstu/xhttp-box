@@ -30,6 +30,13 @@ PROJECT=$(cd "$(dirname "$0")/.."; pwd)
 #   1.13.0-beta.8  -> 1.13.0_beta8-r0
 #   1.13.0-rc.3    -> 1.13.0_rc3-r0
 #   1.13.0         -> 1.13.0-r0
+# A "-slim" suffix is not an apk-tools version suffix, so it selects a distinct
+# package name instead: 0.3.0-slim -> xhttp-box-slim 0.3.0-r0.
+APK_NAME=xhttp-box
+if [[ "$VERSION" == *-slim ]]; then
+  APK_NAME=xhttp-box-slim
+  VERSION="${VERSION%-slim}"
+fi
 APK_VERSION=$(echo "$VERSION" | sed -E 's/-([a-z]+)\.([0-9]+)/_\1\2/')
 APK_VERSION="${APK_VERSION}-r0"
 
@@ -83,12 +90,12 @@ done < "$PACKAGES_DIR/.conffiles" > "$PACKAGES_DIR/.conffiles_static"
 
 # Build APK
 apk --root "$APK_ROOT_DIR" mkpkg \
-  --info "name:xhttp-box" \
+  --info "name:${APK_NAME}" \
   --info "version:${APK_VERSION}" \
   --info "description:Independent, unofficial XHTTP transport implementation derived from sing-box." \
   --info "arch:${ARCHITECTURE}" \
   --info "license:GPL-3.0-or-later with name use or association addition" \
-  --info "origin:xhttp-box" \
+  --info "origin:${APK_NAME}" \
   --info "url:https://github.com/flyzstu/xhttp-box" \
   --info "maintainer:flyzstu <flyzstu@gmail.com>" \
   --files "$ROOT_DIR" \

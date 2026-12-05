@@ -154,14 +154,16 @@ Two workflows live in `.github/workflows/`.
 with the XHTTP tests, and an XHTTP job with the race-detected lifecycle tests
 plus the untagged transport run.
 
-Maintainers can publish a version from the current `main` head with the
-[versioned release workflow](.github/workflows/release.yml). Run **Publish
-Versioned Release**, enter a version such as `0.2.0`, and optionally mark it as
-a prerelease. The workflow rejects duplicate or malformed versions, runs the
-XHTTP test matrix, builds Linux, Android, and Windows archives plus an Alpine
-package, generates `SHA256SUMS`, publishes a same-name GitHub Release, and
-publishes a versioned GHCR image. Stable releases also update the `latest`
-container tag.
+Maintainers can publish a version from the head of the branch the workflow runs
+on with the [versioned release workflow](.github/workflows/release.yml). Run
+**Publish Versioned Release** from the desired branch (`main`, or `slim` for the
+`0.3.0-slim` line), enter a version such as `0.2.0` (`0.3.0-slim` for the slim
+line), and optionally mark it as a prerelease or as the latest release. The
+workflow rejects duplicate or malformed versions, runs the XHTTP test matrix,
+builds Linux, Android, and Windows archives plus an Alpine package, generates
+`SHA256SUMS`, publishes a same-name GitHub Release, and publishes a versioned
+GHCR image. Only releases with `latest` enabled update the `latest` container
+tag.
 
 ## Project status and upstream base
 

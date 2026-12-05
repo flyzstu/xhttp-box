@@ -12,6 +12,11 @@ on:
         required: false
         default: false
         type: boolean
+      latest:
+        description: Mark this release as the latest one
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -30,10 +35,10 @@ jobs:
       release_title: ${{ steps.version.outputs.release_title }}
       target_sha: ${{ steps.target.outputs.target_sha }}
     steps:
-      - name: Checkout main
+      - name: Checkout release branch
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5
         with:
-          ref: main
+          ref: ${{ github.ref_name }}
           fetch-depth: 0
 
       - name: Validate version
@@ -184,6 +189,7 @@ jobs:
       RELEASE_TITLE: ${{ needs.validate.outputs.release_title }}
       TARGET_SHA: ${{ needs.validate.outputs.target_sha }}
       PRERELEASE: ${{ inputs.prerelease }}
+      LATEST: ${{ inputs.latest }}
     steps:
       - name: Download release assets
         uses: actions/download-artifact@v5
@@ -220,9 +226,14 @@ jobs:
       - name: Create release
         run: |
           set -euo pipefail
-          release_flags=(--latest)
+          release_flags=()
           if [[ "$PRERELEASE" == "true" ]]; then
-            release_flags=(--prerelease)
+            release_flags+=(--prerelease)
+          fi
+          if [[ "$LATEST" == "true" ]]; then
+            release_flags+=(--latest)
+          else
+            release_flags+=(--latest=false)
           fi
           gh release create "$RELEASE_TAG" dist/* \
             --target "$TARGET_SHA" \
@@ -265,7 +276,7 @@ jobs:
           images: ${{ env.IMAGE }}
           tags: |
             type=raw,value=${{ env.VERSION }}
-            type=raw,value=latest,enable=${{ !inputs.prerelease }}
+            type=raw,value=latest,enable=${{ inputs.latest }}
 
       - name: Build and publish image
         uses: docker/build-push-action@v6
