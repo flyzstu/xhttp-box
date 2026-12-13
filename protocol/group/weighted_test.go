@@ -170,3 +170,21 @@ func TestNewWeightedValidation(t *testing.T) {
 		})
 	}
 }
+
+func BenchmarkWeightedSelected(b *testing.B) {
+	weights := make([]uint32, 128)
+	for i := range weights {
+		weights[i] = 1
+	}
+	w := newWeightedForTest(weights...)
+	for range weights {
+		w.selectOutbound(N.NetworkTCP)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if w.Selected(N.NetworkTCP) == nil {
+			b.Fatal("no selected member")
+		}
+	}
+}

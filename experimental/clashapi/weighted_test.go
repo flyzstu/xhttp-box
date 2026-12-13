@@ -83,7 +83,11 @@ func TestWeightedProxyInfoIsClashLoadBalance(t *testing.T) {
 		},
 	)
 	require.NoError(t, err)
-	require.NoError(t, detour.(*group.Weighted).Start())
+	scope := adapter.NewScope(t.Context(), log.NewNOPFactory().Logger())
+	t.Cleanup(func() { require.NoError(t, scope.Close()) })
+	for _, stage := range adapter.ListStartStages {
+		require.NoError(t, scope.Start("weighted", detour.(adapter.Lifecycle), stage))
+	}
 
 	server := &Server{urlTestHistory: urltest.NewHistoryStorage()}
 	response, err := proxyInfo(server, detour).MarshalJSON()

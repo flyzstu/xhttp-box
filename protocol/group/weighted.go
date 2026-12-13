@@ -41,6 +41,7 @@ func RegisterWeighted(registry *outbound.Registry) {
 }
 
 var (
+	_ adapter.Lifecycle               = (*Weighted)(nil)
 	_ adapter.OutboundGroup           = (*Weighted)(nil)
 	_ adapter.ConnectionHandler       = (*Weighted)(nil)
 	_ adapter.PacketConnectionHandler = (*Weighted)(nil)
@@ -61,7 +62,7 @@ type Weighted struct {
 	members      []*weightedMember
 	fallbackTag  string
 	fallback     adapter.Outbound
-	lastSelected string
+	lastSelected adapter.Outbound
 
 	healthEnabled    bool
 	healthURL        string
@@ -71,10 +72,11 @@ type Weighted struct {
 	successThreshold uint32
 	cooldown         time.Duration
 
-	access    sync.Mutex
-	checking  atomic.Bool
-	close     chan struct{}
-	closeOnce sync.Once
+	access        sync.Mutex
+	healthStarted atomic.Bool
+	checking      atomic.Bool
+	close         chan struct{}
+	closeOnce     sync.Once
 }
 
 type weightedMember struct {
@@ -170,7 +172,6 @@ func NewWeighted(ctx context.Context, router adapter.Router, logger log.ContextL
 		tags:           tags,
 		members:        members,
 		fallbackTag:    options.Fallback,
-		lastSelected:   tags[0],
 		close:          make(chan struct{}),
 	}
 	if options.HealthCheck != nil && options.HealthCheck.Enabled {
@@ -204,7 +205,22 @@ func NewWeighted(ctx context.Context, router adapter.Router, logger log.ContextL
 	return weighted, nil
 }
 
-func (w *Weighted) Start() error {
+func (w *Weighted) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	switch stage {
+	case adapter.StartStateStart:
+		w.ctx = scope.Context()
+		return w.bindMembers()
+	case adapter.StartStateStarted:
+		if w.healthEnabled {
+			w.healthStarted.Store(true)
+			scope.Add(w.Close)
+			go w.healthLoop()
+		}
+	}
+	return nil
+}
+
+func (w *Weighted) bindMembers() error {
 	for _, member := range w.members {
 		detour, loaded := w.outbound.Outbound(member.tag)
 		if !loaded {
@@ -219,26 +235,20 @@ func (w *Weighted) Start() error {
 		}
 		w.fallback = fallback
 	}
-	return nil
-}
-
-func (w *Weighted) PostStart() error {
-	if !w.healthEnabled {
-		return nil
-	}
-	go w.healthLoop()
+	w.lastSelected = w.members[0].outbound
 	return nil
 }
 
 func (w *Weighted) Close() error {
 	w.closeOnce.Do(func() {
+		w.healthStarted.Store(false)
 		close(w.close)
 	})
 	return nil
 }
 
 func (w *Weighted) InterfaceUpdated(ctx context.Context) {
-	if w.healthEnabled {
+	if w.healthStarted.Load() {
 		go w.checkOutbounds()
 	}
 }
@@ -246,7 +256,10 @@ func (w *Weighted) InterfaceUpdated(ctx context.Context) {
 func (w *Weighted) Now() string {
 	w.access.Lock()
 	defer w.access.Unlock()
-	return w.lastSelected
+	if w.lastSelected == nil {
+		return ""
+	}
+	return w.lastSelected.Tag()
 }
 
 func (w *Weighted) All() []string {
@@ -255,21 +268,16 @@ func (w *Weighted) All() []string {
 
 func (w *Weighted) Selected(network string) adapter.Outbound {
 	w.access.Lock()
-	selected := w.lastSelected
-	var selectedOutbound adapter.Outbound
-	if selected != "" {
-		for _, member := range w.members {
-			if member.tag == selected && member.outbound != nil && containsNetwork(member.outbound.Network(), network) {
-				selectedOutbound = member.outbound
-				break
-			}
-		}
-	}
-	if selectedOutbound == nil && w.fallback != nil && containsNetwork(w.fallback.Network(), network) {
-		selectedOutbound = w.fallback
-	}
+	selected, fallback := w.lastSelected, w.fallback
 	w.access.Unlock()
-	return selectedOutbound
+	// Selectors can change their supported networks at runtime.
+	if selected != nil && containsNetwork(selected.Network(), network) {
+		return selected
+	}
+	if fallback != nil && containsNetwork(fallback.Network(), network) {
+		return fallback
+	}
+	return nil
 }
 
 func (w *Weighted) AttachConnection(closer io.Closer) func() {
@@ -352,10 +360,10 @@ func (w *Weighted) selectOutbound(network string) (adapter.Outbound, *weightedMe
 	}
 	if selected == nil {
 		if w.fallback != nil && containsNetwork(w.fallback.Network(), network) {
-			w.lastSelected = w.fallback.Tag()
+			w.lastSelected = w.fallback
 			return w.fallback, nil
 		}
-		w.lastSelected = ""
+		w.lastSelected = nil
 		return nil, nil
 	}
 	if network == N.NetworkUDP {
@@ -363,7 +371,7 @@ func (w *Weighted) selectOutbound(network string) (adapter.Outbound, *weightedMe
 	} else {
 		selected.currentTCP -= total
 	}
-	w.lastSelected = selected.tag
+	w.lastSelected = selected.outbound
 	return selected.outbound, selected
 }
 
@@ -413,6 +421,8 @@ func (w *Weighted) healthLoop() {
 		select {
 		case <-ticker.C:
 			w.checkOutbounds()
+		case <-w.ctx.Done():
+			return
 		case <-w.close:
 			return
 		}
