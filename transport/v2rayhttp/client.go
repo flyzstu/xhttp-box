@@ -136,9 +136,10 @@ func (c *Client) dialHTTP(ctx context.Context) (net.Conn, error) {
 func (c *Client) dialHTTP2(ctx context.Context) (net.Conn, error) {
 	requestCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	conn := newLateStream(cancel)
+	transport := c.transport.Load()
 	request := &http.Request{
 		Method: c.method,
-		Body:   conn.writer.body,
+		Body:   conn.body,
 		URL:    &c.requestURL,
 		Header: c.headers.Clone(),
 	}
@@ -154,8 +155,8 @@ func (c *Client) dialHTTP2(ctx context.Context) (net.Conn, error) {
 	}
 	keepSession := adapter.KeepSessionFromContext(ctx)
 	conn.onClose = func() {
-		if c.closeIdle.Load() && !keepSession {
-			CloseIdleConnections(c.transport.Load())
+		if transport != c.transport.Load() || (c.closeIdle.Load() && !keepSession) {
+			CloseIdleConnections(transport)
 		}
 	}
 	handshakeTimeout := C.TCPTimeout
@@ -168,7 +169,7 @@ func (c *Client) dialHTTP2(ctx context.Context) (net.Conn, error) {
 		cancel()
 	})
 	go func() {
-		response, err := c.transport.Load().RoundTrip(request)
+		response, err := transport.RoundTrip(request)
 		handshakeTimer.Stop()
 		if err != nil {
 			if handshakeTimedOut.Load() {
@@ -202,9 +203,9 @@ func (c *Client) CloseIdleConnections() {
 
 func (c *Client) Close() error {
 	transport := c.transport.Load()
-	CloseIdleConnections(transport)
 	if stdTransport, ok := transport.(*http.Transport); ok {
-		c.transport.Store(stdTransport.Clone())
+		transport = c.transport.Swap(stdTransport.Clone())
 	}
+	CloseIdleConnections(transport)
 	return nil
 }

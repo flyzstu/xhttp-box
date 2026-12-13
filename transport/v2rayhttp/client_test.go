@@ -107,7 +107,9 @@ type plainConn struct {
 
 func (c plainConn) NetConn() net.Conn                      { return c.Conn }
 func (c plainConn) HandshakeContext(context.Context) error { return nil }
-func (c plainConn) ConnectionState() sTLS.ConnectionState  { return sTLS.ConnectionState{} }
+func (c plainConn) ConnectionState() sTLS.ConnectionState {
+	return sTLS.ConnectionState{NegotiatedProtocol: "h2"}
+}
 
 func newEchoClient(t *testing.T, port uint16) *Client {
 	t.Helper()
@@ -300,4 +302,48 @@ func TestLateStreamCloseEndsRoundTrip(t *testing.T) {
 		t.Fatal("closing the stream left its round trip running")
 	}
 	require.NoError(t, <-closing)
+}
+
+func TestLateStreamLargeWrite(t *testing.T) {
+	stream := newLateStream(func() {})
+	defer stream.Close()
+	payload := make([]byte, 256*1024+13)
+	for i := range payload {
+		payload[i] = byte(i)
+	}
+	done := make(chan error, 1)
+	go func() { _, err := stream.Write(payload); stream.writer.Close(); done <- err }()
+	received, err := io.ReadAll(stream.body)
+	require.NoError(t, err)
+	require.NoError(t, <-done)
+	require.Equal(t, payload, received)
+}
+
+func TestMuxCloseDuringRedial(t *testing.T) {
+	port, _ := startEchoServer(t)
+	client := newEchoClient(t, port)
+	first, err := client.DialContext(context.Background())
+	require.NoError(t, err)
+	defer first.Close()
+	require.NoError(t, waitEstablished(t, first))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 8 {
+			_ = client.Close()
+		}
+	}()
+	next, err := client.DialContext(context.Background())
+	require.NoError(t, err)
+	defer next.Close()
+	require.NoError(t, waitEstablished(t, next))
+	<-done
+	for _, stream := range []net.Conn{first, next} {
+		_, err = stream.Write([]byte("ping"))
+		require.NoError(t, err)
+		var response [4]byte
+		_, err = io.ReadFull(stream, response[:])
+		require.NoError(t, err)
+		require.Equal(t, "ping", string(response[:]))
+	}
 }

@@ -131,7 +131,7 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 	conn := newLateGunConn(pipeInWriter, cancel)
 	keepSession := adapter.KeepSessionFromContext(ctx)
 	conn.onClose = func() {
-		if c.closeIdle.Load() && !keepSession {
+		if transport != c.currentTransport() || (c.closeIdle.Load() && !keepSession) {
 			transport.CloseIdleConnections()
 		}
 	}
