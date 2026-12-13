@@ -23,8 +23,6 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/go-chi/render"
-	"golang.org/x/net/http2"
-	"golang.org/x/net/http2/h2c" //nolint:staticcheck
 )
 
 func RegisterRealmService(registry *boxService.Registry) {
@@ -98,14 +96,21 @@ func NewRealmService(ctx context.Context, logger log.ContextLogger, tag string, 
 			Listen:  options.ListenOptions,
 		}),
 		httpServer: &http.Server{
-			//nolint:staticcheck
-			Handler: h2c.NewHandler(chiRouter, &http2.Server{
-				IdleTimeout:                  time.Duration(options.IdleTimeout),
-				ReadIdleTimeout:              time.Duration(options.KeepAlivePeriod),
-				MaxUploadBufferPerStream:     int32(options.StreamReceiveWindow.Value()),
-				MaxUploadBufferPerConnection: int32(options.ConnectionReceiveWindow.Value()),
-				MaxConcurrentStreams:         uint32(options.MaxConcurrentStreams),
-			}),
+			Handler: chiRouter,
+			Protocols: func() *http.Protocols {
+				protocols := new(http.Protocols)
+				protocols.SetHTTP1(true)
+				protocols.SetHTTP2(true)
+				protocols.SetUnencryptedHTTP2(true)
+				return protocols
+			}(),
+			HTTP2: &http.HTTP2Config{
+				MaxConcurrentStreams:          int(options.MaxConcurrentStreams),
+				MaxReceiveBufferPerStream:     int(options.StreamReceiveWindow.Value()),
+				MaxReceiveBufferPerConnection: int(options.ConnectionReceiveWindow.Value()),
+				SendPingTimeout:               time.Duration(options.KeepAlivePeriod),
+				PingTimeout:                   time.Duration(options.IdleTimeout),
+			},
 			ConnContext: func(ctx context.Context, _ net.Conn) context.Context {
 				return log.ContextWithNewID(ctx)
 			},

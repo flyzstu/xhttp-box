@@ -17,9 +17,6 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	N "github.com/sagernet/sing/common/network"
 	aTLS "github.com/sagernet/sing/common/tls"
-
-	"golang.org/x/net/http2"
-	"golang.org/x/net/http2/h2c" //nolint:staticcheck
 )
 
 func RegisterService(registry *boxService.Registry) {
@@ -83,8 +80,14 @@ func (s *Service) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		scope.Add(s.dashboard.close)
 	}
 	httpServer := &http.Server{
-		//nolint:staticcheck
-		Handler: h2c.NewHandler(newHTTPHandler(s.logger, grpcServer, s.options, s.dashboard), new(http2.Server)),
+		Handler: newHTTPHandler(s.logger, grpcServer, s.options, s.dashboard),
+		Protocols: func() *http.Protocols {
+			protocols := new(http.Protocols)
+			protocols.SetHTTP1(true)
+			protocols.SetHTTP2(true)
+			protocols.SetUnencryptedHTTP2(true)
+			return protocols
+		}(),
 		BaseContext: func(net.Listener) context.Context {
 			return ctx
 		},

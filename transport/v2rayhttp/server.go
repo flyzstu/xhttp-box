@@ -22,9 +22,6 @@ import (
 	N "github.com/sagernet/sing/common/network"
 	aTLS "github.com/sagernet/sing/common/tls"
 	sHttp "github.com/sagernet/sing/protocol/http"
-
-	"golang.org/x/net/http2"
-	"golang.org/x/net/http2/h2c" //nolint:staticcheck
 )
 
 var _ adapter.V2RayServerTransport = (*Server)(nil)
@@ -35,8 +32,6 @@ type Server struct {
 	tlsConfig  tls.ServerConfig
 	handler    adapter.V2RayServerTransportHandler
 	httpServer *http.Server
-	h2Server   *http2.Server
-	h2cHandler http.Handler
 	host       []string
 	path       string
 	method     string
@@ -49,13 +44,10 @@ func NewServer(ctx context.Context, logger logger.ContextLogger, options option.
 		tlsConfig: tlsConfig,
 		logger:    logger,
 		handler:   handler,
-		h2Server: &http2.Server{
-			IdleTimeout: time.Duration(options.IdleTimeout),
-		},
-		host:    options.Host,
-		path:    options.Path,
-		method:  options.Method,
-		headers: options.Headers.Build(),
+		host:      options.Host,
+		path:      options.Path,
+		method:    options.Method,
+		headers:   options.Headers.Build(),
 	}
 	if !strings.HasPrefix(server.path, "/") {
 		server.path = "/" + server.path
@@ -64,6 +56,16 @@ func NewServer(ctx context.Context, logger logger.ContextLogger, options option.
 		Handler:           server,
 		ReadHeaderTimeout: C.TCPTimeout,
 		MaxHeaderBytes:    http.DefaultMaxHeaderBytes,
+		Protocols: func() *http.Protocols {
+			protocols := new(http.Protocols)
+			protocols.SetHTTP1(true)
+			protocols.SetHTTP2(true)
+			protocols.SetUnencryptedHTTP2(true)
+			return protocols
+		}(),
+		HTTP2: &http.HTTP2Config{
+			SendPingTimeout: time.Duration(options.IdleTimeout),
+		},
 		BaseContext: func(net.Listener) context.Context {
 			return ctx
 		},
@@ -71,16 +73,10 @@ func NewServer(ctx context.Context, logger logger.ContextLogger, options option.
 			return log.ContextWithNewID(ctx)
 		},
 	}
-	//nolint:staticcheck
-	server.h2cHandler = h2c.NewHandler(server, server.h2Server)
 	return server, nil
 }
 
 func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
-	if request.Method == "PRI" && len(request.Header) == 0 && request.URL.Path == "*" && request.Proto == "HTTP/2.0" {
-		s.h2cHandler.ServeHTTP(writer, request)
-		return
-	}
 	host := request.Host
 	if len(s.host) > 0 && !common.Contains(s.host, host) {
 		s.invalidRequest(writer, request, http.StatusBadRequest, E.New("bad host: ", host))

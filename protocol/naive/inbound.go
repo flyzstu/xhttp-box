@@ -26,9 +26,6 @@ import (
 	N "github.com/sagernet/sing/common/network"
 	aTLS "github.com/sagernet/sing/common/tls"
 	sHttp "github.com/sagernet/sing/protocol/http"
-
-	"golang.org/x/net/http2"
-	"golang.org/x/net/http2/h2c" //nolint:staticcheck
 )
 
 var (
@@ -106,8 +103,14 @@ func (n *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			return err
 		}
 		n.httpServer = &http.Server{
-			//nolint:staticcheck
-			Handler: h2c.NewHandler(n, &http2.Server{}),
+			Handler: n,
+			Protocols: func() *http.Protocols {
+				protocols := new(http.Protocols)
+				protocols.SetHTTP1(true)
+				protocols.SetHTTP2(true)
+				protocols.SetUnencryptedHTTP2(true)
+				return protocols
+			}(),
 			BaseContext: func(listener net.Listener) context.Context {
 				return n.ctx
 			},
