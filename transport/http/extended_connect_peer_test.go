@@ -98,15 +98,13 @@ func TestExtendedConnectPeerWithoutSupport(t *testing.T) {
 		Host:   "127.0.0.1:1",
 		Header: http.Header{":protocol": {"connect-udp"}, "Capsule-Protocol": {"?1"}},
 	}
-	_, err = h2Conn.roundTrip(request)
+	response, err := h2Conn.roundTrip(request)
 	if !extendedConnectServerAvailable {
-		require.Error(t, err)
 		require.ErrorIs(t, classifyConnectError(err), errExtendedConnectUnsupported)
 		return
 	}
-	// The peer announced the setting but rejected the request itself, which is
-	// not a capability answer: openTunnel must not fall back on it.
 	require.NoError(t, err)
+	response.Body.Close()
 }
 
 // TestExtendedConnectFallback checks openTunnel's policy around the
@@ -116,18 +114,12 @@ func TestExtendedConnectPeerWithoutSupport(t *testing.T) {
 // is what any server built without the badlinkname gate is.
 func TestExtendedConnectFallback(t *testing.T) {
 	t.Run("forbidden", func(t *testing.T) {
-		testServer, tlsConfig := newExtendedConnectServer(t, nil)
-		client := newExtendedConnectClient(t, testServer.URL, tlsConfig, true)
-		_, err := client.OpenTunnel(context.Background(), "connect-udp", "/.well-known/masque/udp/127.0.0.1/1/")
-		// The client always attempts extended CONNECT now. A plain build has
-		// no tunnel in the server, so the answer is the server's 404; the
-		// badlinkname build announces the capability, so the same peer ends
-		// the connection instead. Either way the tunnel must not be silently
-		// downgraded to HTTP/1.
-		require.Error(t, err)
-		if !extendedConnectServerAvailable {
-			require.ErrorIs(t, classifyConnectError(err), errExtendedConnectUnsupported)
-		}
+		_, address, pool, _ := startFramesPeer(t, false)
+		client := newPeerClient(t, address, pool, "example.org", true)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err := client.OpenTunnel(ctx, "connect-udp", "/.well-known/masque/udp/127.0.0.1/1/")
+		require.ErrorIs(t, err, errExtendedConnectUnsupported)
 	})
 	t.Run("http1-upgrade", func(t *testing.T) {
 		upgraded := make(chan struct{})
@@ -163,9 +155,10 @@ func TestExtendedConnectFallback(t *testing.T) {
 				go server.ServeConnection(context.Background(), conn, NewReader(conn), nil, M.Socksaddr{}, nil)
 			}
 		}()
+		peer, address, pool, _ := startFramesPeer(t, false)
 		client, err := NewClient(ClientOptions{
 			Server:      M.ParseSocksaddr(listener.Addr().String()),
-			Dialer:      N.SystemDialer,
+			Dialer:      &testTLSDialer{Dialer: N.SystemDialer, rootCAs: pool, serverName: "example.org", address: address},
 			HTTP1Dialer: N.SystemDialer,
 			Version:     2,
 		})
@@ -178,6 +171,8 @@ func TestExtendedConnectFallback(t *testing.T) {
 		conn.Close()
 		select {
 		case <-upgraded:
+			require.Equal(t, int32(1), peer.connections.Load())
+			require.True(t, client.http2ExtendedConnectUnsupported.Load())
 		case <-ctx.Done():
 			t.Fatal("tunnel was not upgraded over HTTP/1")
 		}
@@ -222,9 +217,13 @@ type testTLSDialer struct {
 	N.Dialer
 	rootCAs    *x509.CertPool
 	serverName string
+	address    string
 }
 
 func (d *testTLSDialer) DialTLSContext(ctx context.Context, destination M.Socksaddr) (aTLS.Conn, error) {
+	if d.address != "" {
+		destination = M.ParseSocksaddr(d.address)
+	}
 	conn, err := N.SystemDialer.DialContext(ctx, N.NetworkTCP, destination)
 	if err != nil {
 		return nil, err

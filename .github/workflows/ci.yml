@@ -98,3 +98,51 @@ jobs:
       # and `!with_utls`; the tagged variants already run in `test`.
       - name: Transport tests
         run: go test -count=1 ./transport/v2rayxhttp
+
+  extended-connect:
+    name: Extended CONNECT (Go ${{ matrix.go-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        go-version:
+          - '1.26.12'
+          - '1.27.0'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go-version }}
+          cache: true
+
+      - name: Check toolchain
+        run: |
+          go version
+          go version | grep -qF "go${{ matrix.go-version }} "
+
+      # The badlinkname build is the only one whose server announces
+      # SETTINGS_ENABLE_CONNECT_PROTOCOL, so the real extended CONNECT tunnel
+      # runs here; without the flags the test skips itself.
+      - name: Extended CONNECT round trip
+        run: >-
+          go test -count=1 -v -tags badlinkname -ldflags=-checklinkname=0
+          -run '^(TestExtendedConnectRoundTripEcho|TestExtendedConnectPeer[^/]*|TestExtendedConnectFallback|TestClientConnMirrorLayout)$'
+          ./transport/http
+
+      - name: Plain build extended CONNECT path
+        run: >-
+          go test -count=1 -v
+          -run '^(TestExtendedConnectPeer[^/]*|TestExtendedConnectFallback|TestClientConnMirrorLayout)$'
+          ./transport/http
+
+      - name: Multiplexed stream lifecycle
+        run: go test -count=1 -race ./transport/v2rayhttp ./transport/v2raygrpclite
+
+      - name: TLS forward scheme and MASQUE over HTTP/2
+        working-directory: test
+        run: >-
+          go test -count=1 -v -tags with_quic,badlinkname -ldflags=-checklinkname=0
+          -run '^TestHTTPForwardHTTP2Target$|^TestMASQUESelfToSelf$/^HTTP2$' .

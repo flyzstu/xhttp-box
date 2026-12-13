@@ -6,7 +6,6 @@ import (
 	"crypto/x509"
 	"io"
 	"net"
-	"net/http"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -30,52 +29,6 @@ type extendedConnectPeer struct {
 	tunnelled   chan struct{}
 	tunnelOnce  sync.Once
 	connections atomic.Int32
-}
-
-func (p *extendedConnectPeer) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
-	conn, buffered, err := http.NewResponseController(writer).Hijack()
-	if err != nil {
-		panic(err)
-	}
-	p.serve(&bufferedConn{Conn: conn, reader: buffered})
-	conn.Close()
-}
-
-type bufferedConn struct {
-	net.Conn
-	reader io.Reader
-}
-
-func (c *bufferedConn) Read(buffer []byte) (int, error) {
-	return c.reader.Read(buffer)
-}
-
-// NewClientConn serves the connection with frames directly: Transport.
-// NewClientConn never falls back to the HTTP/1 handler that ServeHTTP is, so
-// without this the peer would look like a plain HTTP/2 server that never
-// sends a SETTINGS frame.
-func (p *extendedConnectPeer) NewClientConn(conn net.Conn, _ func()) (http.RoundTripper, error) {
-	go p.serve(conn)
-	return peerRoundTripper{}, nil
-}
-
-type peerRoundTripper struct{}
-
-func (peerRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
-	return nil, http.ErrNotSupported
-}
-
-func (peerRoundTripper) Close() error { return nil }
-
-// CloseIdleConnections keeps Transport.NewClientConn IDs stable; DialContext
-// is borrowed by httptest-style setups and must not be called here.
-func (peerRoundTripper) CloseIdleConnections() {}
-
-// AltProto advertises that the connection speaks HTTP/2 with prior knowledge:
-// Transport.NewClientConn only wraps the conn in an HTTP/2 client for an
-// "http" scheme when the RoundTripper says it handles that scheme.
-func (peerRoundTripper) AltProto() map[string]http.RoundTripper {
-	return map[string]http.RoundTripper{"http": peerRoundTripper{}}
 }
 
 const (
@@ -106,9 +59,7 @@ func (p *extendedConnectPeer) serve(conn net.Conn) {
 	if _, err := conn.Write(settingsFrame); err != nil {
 		return
 	}
-	totalFrames := 0
-	for index := 0; ; index++ {
-		totalFrames++
+	for {
 		frame, err := peerReadFrame(conn)
 		if err != nil {
 			return

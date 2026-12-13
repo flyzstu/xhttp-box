@@ -45,7 +45,7 @@ func (c *http2ClientConn) reserveNewRequest() bool {
 }
 
 func (c *http2ClientConn) roundTrip(request *http.Request) (*http.Response, error) {
-	if extendedConnectBypass && request.Header.Get(":protocol") != "" {
+	if request.Header.Get(":protocol") != "" {
 		return c.roundTripExtendedConnect(request)
 	}
 	return c.ClientConn.RoundTrip(request)
