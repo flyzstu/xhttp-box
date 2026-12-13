@@ -2,7 +2,6 @@ package v2rayhttp
 
 import (
 	"context"
-	"io"
 	"math/rand"
 	"net"
 	"net/http"
@@ -135,11 +134,11 @@ func (c *Client) dialHTTP(ctx context.Context) (net.Conn, error) {
 }
 
 func (c *Client) dialHTTP2(ctx context.Context) (net.Conn, error) {
-	pipeInReader, pipeInWriter := io.Pipe()
 	requestCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	conn := newLateStream(cancel)
 	request := &http.Request{
 		Method: c.method,
-		Body:   pipeInReader,
+		Body:   conn.writer.body,
 		URL:    &c.requestURL,
 		Header: c.headers.Clone(),
 	}
@@ -153,7 +152,6 @@ func (c *Client) dialHTTP2(ctx context.Context) (net.Conn, error) {
 	default:
 		request.Host = c.host[rand.Intn(hostLen)]
 	}
-	conn := NewLateHTTPConn(pipeInWriter, cancel)
 	keepSession := adapter.KeepSessionFromContext(ctx)
 	conn.onClose = func() {
 		if c.closeIdle.Load() && !keepSession {
@@ -176,12 +174,12 @@ func (c *Client) dialHTTP2(ctx context.Context) (net.Conn, error) {
 			if handshakeTimedOut.Load() {
 				err = os.ErrDeadlineExceeded
 			}
-			conn.Setup(nil, err)
+			conn.established(nil, err)
 		} else if response.StatusCode != 200 {
 			response.Body.Close()
-			conn.Setup(nil, E.New("v2ray-http: unexpected status: ", response.Status))
+			conn.established(nil, E.New("v2ray-http: unexpected status: ", response.Status))
 		} else {
-			conn.Setup(response.Body, nil)
+			conn.established(response.Body, nil)
 		}
 	}()
 	return conn, nil
