@@ -13,7 +13,7 @@ const extendedConnectBypass = true
 
 // clientConnMirror matches the method set (names AND signatures) of the
 // stdlib's unexported net/http.genericClientConn interface; see the go1.26
-// file for the ordering rationale.
+// file for why the method order is irrelevant.
 type clientConnMirror interface {
 	Available() int
 	Close() error
@@ -28,8 +28,7 @@ type clientConnMirror interface {
 // ":protocol" pseudo header, bypassing the stdlib ClientConn header
 // validation that rejects the pseudo header; see the go1.26 file for details.
 func (c *http2ClientConn) roundTripExtendedConnect(request *http.Request) (*http.Response, error) {
-	words := (*[2]unsafe.Pointer)(unsafe.Pointer(c.ClientConn))
-	mirror := *(*clientConnMirror)(unsafe.Pointer(words))
+	mirror := *(*clientConnMirror)(unsafe.Pointer(c.ClientConn))
 	if mirror == nil {
 		return c.ClientConn.RoundTrip(request)
 	}

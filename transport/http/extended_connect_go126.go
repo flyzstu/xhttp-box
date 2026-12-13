@@ -12,10 +12,12 @@ import (
 const extendedConnectBypass = true
 
 // clientConnMirror matches the method set (names AND signatures) of the
-// stdlib's unexported net/http.genericClientConn interface, so the itab
-// stored in a (*http.ClientConn) can be reinterpreted losslessly. Interface
-// method tables are ordered by method name (sorted by the linker):
-// Available, Close, Err, InFlight, Release, Reserve, RoundTrip.
+// stdlib's unexported net/http.genericClientConn interface, so a
+// (*http.ClientConn) can be reinterpreted as it and receive the request
+// without the exported method's header validation. Method order here does not
+// matter: a type's itab is keyed by the target interface type, and an
+// assertion between interfaces with identical method sets returns the stored
+// itab unchanged.
 type clientConnMirror interface {
 	Available() int
 	Close() error
@@ -34,9 +36,9 @@ type clientConnMirror interface {
 // it. Recover that interface value and dispatch RoundTrip directly.
 func (c *http2ClientConn) roundTripExtendedConnect(request *http.Request) (*http.Response, error) {
 	// (*http.ClientConn)'s first field cc holds the genericClientConn
-	// interface value (itab + data words).
-	words := (*[2]unsafe.Pointer)(unsafe.Pointer(c.ClientConn))
-	mirror := *(*clientConnMirror)(unsafe.Pointer(words))
+	// interface value (itab + data words), so addressing the ClientConn as a
+	// mirror interface reads exactly that value.
+	mirror := *(*clientConnMirror)(unsafe.Pointer(c.ClientConn))
 	if mirror == nil {
 		return c.ClientConn.RoundTrip(request)
 	}
