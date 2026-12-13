@@ -389,6 +389,7 @@ func (s *serverSession) markConnected() bool {
 	}
 	return true
 }
+
 func (s *serverSession) close() {
 	s.closeOnce.Do(func() { close(s.closed); _ = s.reader.Close(); _ = s.writer.Close(); s.markConnected() })
 }

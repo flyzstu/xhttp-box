@@ -19,7 +19,6 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/json/badoption"
 	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/protocol/socks"
@@ -399,8 +398,9 @@ func interopTransportOptions(xhttp option.V2RayXHTTPOptions) *option.V2RayTransp
 }
 
 func interopListen(port uint16) option.ListenOptions {
+	listenAddr := badoption.Addr(netip.MustParseAddr("127.0.0.1"))
 	return option.ListenOptions{
-		Listen:     common.Ptr(badoption.Addr(netip.MustParseAddr("127.0.0.1"))),
+		Listen:     &listenAddr,
 		ListenPort: port,
 	}
 }

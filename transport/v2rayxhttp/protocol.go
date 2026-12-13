@@ -278,7 +278,7 @@ func paddingValue(method string, length int) string {
 	var value strings.Builder
 	size := length + length/2 + 8
 	value.Grow(size)
-	for i := 0; i < size; i++ {
+	for i := range size {
 		value.WriteByte(alphabet[(i*37+length*17)%len(alphabet)])
 	}
 	return tokenPrefix(value.String(), length)

@@ -160,6 +160,7 @@ func TestApplyMetadataPathRoundTrip(t *testing.T) {
 	require.Equal(t, "session", sessionID)
 	require.Empty(t, sequence)
 }
+
 func TestPaddingWireCompatibility(t *testing.T) {
 	const alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 	for size := 1; size <= cachedPaddingLimit+32; size++ {

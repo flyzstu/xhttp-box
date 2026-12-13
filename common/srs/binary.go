@@ -270,7 +270,8 @@ func readDefaultRule(reader varbin.Reader, recover bool) (rule option.DefaultHea
 					if err != nil {
 						return
 					}
-					value = append(value, common.Ptr(badoption.Prefixable(prefix)))
+					value = append(value, new(badoption.Prefixable))
+					*value[len(value)-1] = badoption.Prefixable(prefix)
 				}
 				rule.NetworkInterfaceAddress.Put(option.InterfaceType(key), value)
 			}
@@ -287,7 +288,8 @@ func readDefaultRule(reader varbin.Reader, recover bool) (rule option.DefaultHea
 				if err != nil {
 					return
 				}
-				value = append(value, common.Ptr(badoption.Prefixable(prefix)))
+				value = append(value, new(badoption.Prefixable))
+				*value[len(value)-1] = badoption.Prefixable(prefix)
 			}
 			rule.DefaultInterfaceAddress = value
 		case ruleItemFinal:
