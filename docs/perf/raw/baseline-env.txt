@@ -1,0 +1,13 @@
+date: 2026-12-13T18:43:52+08:00
+baseline commit: aefa030a (production code unmodified)
+go version go1.26.12 linux/amd64
+GOFLAGS: 
+GOGC: 
+GOMAXPROCS: 
+CPU(s):                                  12
+Model name:                              Intel(R) Core(TM) i5-10400 CPU @ 2.90GHz
+Thread(s) per core:                      2
+CPU(s) scaling MHz:                      86%
+CPU max MHz:                             4300.0000
+CPU min MHz:                             800.0000
+Linux k0s-share2 7.1.13-200.fc44.x86_64 #1 SMP PREEMPT_DYNAMIC Wed Sep  2 13:58:38 UTC 2026 x86_64 GNU/Linux
