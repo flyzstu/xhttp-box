@@ -42,6 +42,7 @@ icon: material/alert-decagram
     "default_interface": "",
     "default_mark": 0,
     "find_process": false,
+    "cache_static_decisions": false,
     "find_neighbor": false,
     "dhcp_lease_files": [],
     "default_http_client": "",
@@ -124,6 +125,12 @@ Takes no effect if `outbound.routing_mark` is set.
     Only supported on Linux, Windows, and macOS.
 
 Enable process search for logging when no `process_name`, `process_path`, `package_name`, `user` or `user_id` rules exist.
+
+#### cache_static_decisions
+
+Cache matching decisions for contiguous groups of at least eight static terminal rules. Disabled by default: repeated destinations benefit, but cold misses add hashing and storage overhead. The in-memory cache holds at most 4096 entries per router.
+
+Rules involving process, source address/port, IP/DNS, rule sets, network state, logical rules, sniff or resolve use the normal path. Actions and outbound selection still run for each connection. Reload creates a new cache; a network reset purges it.
 
 #### find_neighbor
 

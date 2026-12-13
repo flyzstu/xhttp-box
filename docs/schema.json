@@ -14809,6 +14809,9 @@
         "find_process": {
           "type": "boolean"
         },
+        "cache_static_decisions": {
+          "type": "boolean"
+        },
         "find_neighbor": {
           "type": "boolean"
         },

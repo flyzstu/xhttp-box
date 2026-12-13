@@ -45,14 +45,16 @@ func (benchDNSRouter) Start(adapter.StartStage, *adapter.Scope) error { return n
 func (benchDNSRouter) Exchange(context.Context, *mDNS.Msg, adapter.DNSQueryOptions) (*mDNS.Msg, error) {
 	return nil, nil
 }
+
 func (benchDNSRouter) ExchangeAsync(context.Context, *mDNS.Msg, adapter.DNSQueryOptions, func(*mDNS.Msg, error)) {
 }
+
 func (benchDNSRouter) Lookup(context.Context, string, adapter.DNSQueryOptions) ([]netip.Addr, error) {
 	return nil, nil
 }
-func (benchDNSRouter) ClearCache()                            {}
+func (benchDNSRouter) ClearCache()                                    {}
 func (benchDNSRouter) LookupReverseMapping(netip.Addr) (string, bool) { return "", false }
-func (benchDNSRouter) ResetNetwork()                          {}
+func (benchDNSRouter) ResetNetwork()                                  {}
 
 type benchDNSTransportManager struct{}
 
@@ -75,7 +77,7 @@ func (s *benchProcessSearcher) FindProcessInfo(context.Context, string, netip.Ad
 	owner := s.owner
 	return &owner, nil
 }
-func (s *benchProcessSearcher) ResetCache() {}
+func (s *benchProcessSearcher) ResetCache()  {}
 func (s *benchProcessSearcher) Close() error { return nil }
 
 type benchRuleSet struct {
@@ -83,7 +85,7 @@ type benchRuleSet struct {
 	rule adapter.HeadlessRule
 }
 
-func (s *benchRuleSet) Name() string { return s.name }
+func (s *benchRuleSet) Name() string                                                  { return s.name }
 func (s *benchRuleSet) StartContext(context.Context, *adapter.HTTPStartContext) error { return nil }
 func (s *benchRuleSet) Metadata() adapter.RuleSetMetadata                             { return adapter.RuleSetMetadata{} }
 func (s *benchRuleSet) ExtractIPSet() []*netipx.IPSet                                 { return nil }
@@ -232,13 +234,13 @@ func newBenchRouter(tb testing.TB, options benchRouterOptions) (*Router, *benchP
 	ctx := service.ContextWithDefaultRegistry(context.Background())
 	logger := log.NewNOPFactory().NewLogger("router")
 	router := &Router{
-		ctx:               ctx,
-		logger:            logger,
-		rules:             nil,
-		ruleSetMap:        make(map[string]adapter.RuleSet),
-		dns:               benchDNSRouter{},
-		dnsTransport:      benchDNSTransportManager{},
-		processSearcher:   nil,
+		ctx:             ctx,
+		logger:          logger,
+		rules:           nil,
+		ruleSetMap:      make(map[string]adapter.RuleSet),
+		dns:             benchDNSRouter{},
+		dnsTransport:    benchDNSTransportManager{},
+		processSearcher: nil,
 	}
 	service.MustRegister[adapter.Router](ctx, router)
 
@@ -447,14 +449,14 @@ func (c *benchStreamConn) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-func (c *benchStreamConn) Write(p []byte) (int, error)       { return len(p), nil }
-func (c *benchStreamConn) Close() error                      { return nil }
-func (c *benchStreamConn) LocalAddr() net.Addr               { return benchAddr{} }
-func (c *benchStreamConn) RemoteAddr() net.Addr              { return benchAddr{} }
-func (c *benchStreamConn) SetDeadline(time.Time) error       { return nil }
-func (c *benchStreamConn) SetReadDeadline(time.Time) error   { return nil }
-func (c *benchStreamConn) SetWriteDeadline(time.Time) error  { return nil }
-func (c *benchStreamConn) reset()                            { c.readIndex = 0; c.remaining = nil }
+func (c *benchStreamConn) Write(p []byte) (int, error)      { return len(p), nil }
+func (c *benchStreamConn) Close() error                     { return nil }
+func (c *benchStreamConn) LocalAddr() net.Addr              { return benchAddr{} }
+func (c *benchStreamConn) RemoteAddr() net.Addr             { return benchAddr{} }
+func (c *benchStreamConn) SetDeadline(time.Time) error      { return nil }
+func (c *benchStreamConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *benchStreamConn) SetWriteDeadline(time.Time) error { return nil }
+func (c *benchStreamConn) reset()                           { c.readIndex = 0; c.remaining = nil }
 
 var (
 	tlsHelloOnce sync.Once

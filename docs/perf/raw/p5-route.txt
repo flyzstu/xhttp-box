@@ -1,0 +1,26 @@
+goos: linux
+goarch: amd64
+pkg: github.com/sagernet/sing-box/route
+cpu: Intel(R) Core(TM) i5-10400 CPU @ 2.90GHz
+BenchmarkRouteDecisionCacheCold/false-12         	    6574	      9190 ns/op	    1940 B/op	      66 allocs/op
+BenchmarkRouteDecisionCacheCold/false-12         	    6850	      9206 ns/op	    1939 B/op	      66 allocs/op
+BenchmarkRouteDecisionCacheCold/false-12         	    6670	      9518 ns/op	    1940 B/op	      66 allocs/op
+BenchmarkRouteDecisionCacheCold/false-12         	    6753	      9263 ns/op	    1939 B/op	      66 allocs/op
+BenchmarkRouteDecisionCacheCold/false-12         	    6874	      9124 ns/op	    1939 B/op	      66 allocs/op
+BenchmarkRouteDecisionCacheCold/true-12          	    6517	      9396 ns/op	    2349 B/op	      67 allocs/op
+BenchmarkRouteDecisionCacheCold/true-12          	    7114	      9378 ns/op	    2315 B/op	      67 allocs/op
+BenchmarkRouteDecisionCacheCold/true-12          	    6903	      9343 ns/op	    2325 B/op	      67 allocs/op
+BenchmarkRouteDecisionCacheCold/true-12          	    6814	      9280 ns/op	    2330 B/op	      67 allocs/op
+BenchmarkRouteDecisionCacheCold/true-12          	    7058	      9389 ns/op	    2318 B/op	      67 allocs/op
+BenchmarkRouteDecisionCache/false-12             	    6705	      8619 ns/op	    1488 B/op	      67 allocs/op
+BenchmarkRouteDecisionCache/false-12             	    6601	      8723 ns/op	    1488 B/op	      67 allocs/op
+BenchmarkRouteDecisionCache/false-12             	    7060	      8474 ns/op	    1488 B/op	      67 allocs/op
+BenchmarkRouteDecisionCache/false-12             	    7190	      8627 ns/op	    1488 B/op	      67 allocs/op
+BenchmarkRouteDecisionCache/false-12             	    7087	      8553 ns/op	    1488 B/op	      67 allocs/op
+BenchmarkRouteDecisionCache/true-12              	   91605	       727.3 ns/op	     984 B/op	       4 allocs/op
+BenchmarkRouteDecisionCache/true-12              	   70764	       732.8 ns/op	     984 B/op	       4 allocs/op
+BenchmarkRouteDecisionCache/true-12              	   88101	       677.7 ns/op	     984 B/op	       4 allocs/op
+BenchmarkRouteDecisionCache/true-12              	   75823	       676.8 ns/op	     984 B/op	       4 allocs/op
+BenchmarkRouteDecisionCache/true-12              	   94678	       645.3 ns/op	     984 B/op	       4 allocs/op
+PASS
+ok  	github.com/sagernet/sing-box/route	1.284s

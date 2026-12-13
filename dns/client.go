@@ -296,14 +296,6 @@ func (c *Client) beginExchange(ctx context.Context, transport adapter.DNSTranspo
 	if !disableCache {
 		cacheKey := c.newCacheKey(transport, question, message, options)
 		operation.cacheKey = cacheKey
-		exchangeKey := dnsExchangeKey{dnsCacheKey: cacheKey, timeout: options.Timeout}
-		cond, loaded := c.cacheLock.LoadOrStore(exchangeKey, make(chan struct{}))
-		if !loaded {
-			operation.releaseCond = func() {
-				c.cacheLock.Delete(exchangeKey)
-				close(cond)
-			}
-		}
 		for {
 			response, ttl, isStale := c.loadResponse(cacheKey)
 			if response != nil && (!isStale || !options.DisableOptimisticCache) {
@@ -323,9 +315,24 @@ func (c *Client) beginExchange(ctx context.Context, transport adapter.DNSTranspo
 				response.Id = message.Id
 				return nil, response, exchangeDone, nil
 			}
-			if !loaded {
+			if operation.releaseCond != nil {
 				break
 			}
+			exchangeKey := dnsExchangeKey{dnsCacheKey: cacheKey, timeout: options.Timeout}
+			cond, loaded := c.cacheLock.Load(exchangeKey)
+			if !loaded {
+				cond, loaded = c.cacheLock.LoadOrStore(exchangeKey, make(chan struct{}))
+				if !loaded {
+					operation.releaseCond = func() {
+						c.cacheLock.Delete(exchangeKey)
+						close(cond)
+					}
+					// Recheck the cache after acquiring ownership: an exchange may
+					// have completed between the cache miss and LoadOrStore.
+					continue
+				}
+			}
+
 			if !allowWait {
 				return nil, nil, exchangeWait, nil
 			}
@@ -340,7 +347,6 @@ func (c *Client) beginExchange(ctx context.Context, transport adapter.DNSTranspo
 			}
 			cacheKey = c.newCacheKey(transport, question, message, options)
 			operation.cacheKey = cacheKey
-			loaded = false
 		}
 	}
 

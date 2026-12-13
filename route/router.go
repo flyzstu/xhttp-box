@@ -25,48 +25,51 @@ import (
 var _ adapter.Router = (*Router)(nil)
 
 type Router struct {
-	ctx               context.Context
-	logger            log.ContextLogger
-	inbound           adapter.InboundManager
-	outbound          adapter.OutboundManager
-	dns               adapter.DNSRouter
-	dnsTransport      adapter.DNSTransportManager
-	connection        adapter.ConnectionManager
-	network           adapter.NetworkManager
-	httpClientManager adapter.HTTPClientManager
-	rules             []adapter.Rule
-	needFindProcess   bool
-	needFindNeighbor  bool
-	leaseFiles        []string
-	ruleSets          []adapter.RuleSet
-	ruleSetMap        map[string]adapter.RuleSet
-	ruleSetUpdater    *R.RuleSetUpdater
-	processSearcher   process.Searcher
-	processCache      *freelru.Cache[processCacheKey, processCacheEntry]
-	neighborResolver  adapter.NeighborResolver
-	pauseManager      pause.Manager
-	trackers          []adapter.ConnectionTracker
-	platformInterface adapter.PlatformInterface
+	ctx                  context.Context
+	logger               log.ContextLogger
+	inbound              adapter.InboundManager
+	outbound             adapter.OutboundManager
+	dns                  adapter.DNSRouter
+	dnsTransport         adapter.DNSTransportManager
+	connection           adapter.ConnectionManager
+	network              adapter.NetworkManager
+	httpClientManager    adapter.HTTPClientManager
+	rules                []adapter.Rule
+	decisionCache        *routeDecisionCache
+	cacheStaticDecisions bool
+	needFindProcess      bool
+	needFindNeighbor     bool
+	leaseFiles           []string
+	ruleSets             []adapter.RuleSet
+	ruleSetMap           map[string]adapter.RuleSet
+	ruleSetUpdater       *R.RuleSetUpdater
+	processSearcher      process.Searcher
+	processCache         *freelru.Cache[processCacheKey, processCacheEntry]
+	neighborResolver     adapter.NeighborResolver
+	pauseManager         pause.Manager
+	trackers             []adapter.ConnectionTracker
+	platformInterface    adapter.PlatformInterface
 }
 
 func NewRouter(ctx context.Context, logFactory log.Factory, options option.RouteOptions, dnsOptions option.DNSOptions) *Router {
 	return &Router{
-		ctx:               ctx,
-		logger:            logFactory.NewLogger("router"),
-		inbound:           service.FromContext[adapter.InboundManager](ctx),
-		outbound:          service.FromContext[adapter.OutboundManager](ctx),
-		dns:               service.FromContext[adapter.DNSRouter](ctx),
-		dnsTransport:      service.FromContext[adapter.DNSTransportManager](ctx),
-		connection:        service.FromContext[adapter.ConnectionManager](ctx),
-		network:           service.FromContext[adapter.NetworkManager](ctx),
-		httpClientManager: service.FromContext[adapter.HTTPClientManager](ctx),
-		rules:             make([]adapter.Rule, 0, len(options.Rules)),
-		ruleSetMap:        make(map[string]adapter.RuleSet),
-		needFindProcess:   hasRule(options.Rules, isProcessRule) || hasDNSRule(dnsOptions.Rules, isProcessDNSRule) || options.FindProcess,
-		needFindNeighbor:  hasRule(options.Rules, isNeighborRule) || hasDNSRule(dnsOptions.Rules, isNeighborDNSRule) || hasLocalNeighborDNSServer(dnsOptions.Servers) || options.FindNeighbor,
-		leaseFiles:        options.DHCPLeaseFiles,
-		pauseManager:      service.FromContext[pause.Manager](ctx),
-		platformInterface: service.FromContext[adapter.PlatformInterface](ctx),
+		ctx:                  ctx,
+		logger:               logFactory.NewLogger("router"),
+		inbound:              service.FromContext[adapter.InboundManager](ctx),
+		outbound:             service.FromContext[adapter.OutboundManager](ctx),
+		dns:                  service.FromContext[adapter.DNSRouter](ctx),
+		dnsTransport:         service.FromContext[adapter.DNSTransportManager](ctx),
+		connection:           service.FromContext[adapter.ConnectionManager](ctx),
+		network:              service.FromContext[adapter.NetworkManager](ctx),
+		httpClientManager:    service.FromContext[adapter.HTTPClientManager](ctx),
+		rules:                make([]adapter.Rule, 0, len(options.Rules)),
+		cacheStaticDecisions: options.CacheStaticDecisions,
+		ruleSetMap:           make(map[string]adapter.RuleSet),
+		needFindProcess:      hasRule(options.Rules, isProcessRule) || hasDNSRule(dnsOptions.Rules, isProcessDNSRule) || options.FindProcess,
+		needFindNeighbor:     hasRule(options.Rules, isNeighborRule) || hasDNSRule(dnsOptions.Rules, isNeighborDNSRule) || hasLocalNeighborDNSServer(dnsOptions.Servers) || options.FindNeighbor,
+		leaseFiles:           options.DHCPLeaseFiles,
+		pauseManager:         service.FromContext[pause.Manager](ctx),
+		platformInterface:    service.FromContext[adapter.PlatformInterface](ctx),
 	}
 }
 
@@ -94,6 +97,9 @@ func (r *Router) Initialize(rules []option.Rule, ruleSets []option.RuleSet) erro
 			r.ruleSets = append(r.ruleSets, ruleSet)
 			r.ruleSetMap[tag] = ruleSet
 		}
+	}
+	if r.cacheStaticDecisions {
+		r.decisionCache = newRouteDecisionCache(r.rules)
 	}
 	return nil
 }
@@ -253,6 +259,9 @@ func (r *Router) NeighborResolver() adapter.NeighborResolver {
 }
 
 func (r *Router) ResetNetwork() {
+	if r.decisionCache != nil {
+		r.decisionCache.cache.Purge()
+	}
 	r.httpClientManager.ResetNetwork()
 	r.dns.ResetNetwork()
 	if r.processCache != nil {

@@ -27,10 +27,10 @@ type benchDNSTransport struct {
 }
 
 func (t *benchDNSTransport) Start(adapter.StartStage, *adapter.Scope) error { return nil }
-func (t *benchDNSTransport) Type() string                                  { return "bench" }
-func (t *benchDNSTransport) Tag() string                                   { return "bench" }
-func (t *benchDNSTransport) Dependencies() []string                        { return nil }
-func (t *benchDNSTransport) Reset()                                        {}
+func (t *benchDNSTransport) Type() string                                   { return "bench" }
+func (t *benchDNSTransport) Tag() string                                    { return "bench" }
+func (t *benchDNSTransport) Dependencies() []string                         { return nil }
+func (t *benchDNSTransport) Reset()                                         {}
 
 func (t *benchDNSTransport) Exchange(_ context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
 	t.calls.Add(1)

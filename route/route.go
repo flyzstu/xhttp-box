@@ -650,7 +650,14 @@ func (r *Router) matchRule(
 	}
 
 match:
-	for currentRuleIndex, currentRule := range r.rules {
+	for currentRuleIndex := 0; currentRuleIndex < len(r.rules); currentRuleIndex++ {
+		if r.decisionCache != nil {
+			currentRuleIndex = r.decisionCache.next(r.rules, currentRuleIndex, metadata)
+			if currentRuleIndex == len(r.rules) {
+				break
+			}
+		}
+		currentRule := r.rules[currentRuleIndex]
 		metadata.ResetRuleCache()
 		if !currentRule.Match(metadata) {
 			continue

@@ -1,0 +1,26 @@
+goos: linux
+goarch: amd64
+pkg: github.com/sagernet/sing-box/dns
+cpu: Intel(R) Core(TM) i5-10400 CPU @ 2.90GHz
+BenchmarkDNSExchangeHotCache-12    	   33206	      1723 ns/op	    1160 B/op	      25 allocs/op
+BenchmarkDNSExchangeHotCache-12    	   34948	      1755 ns/op	    1160 B/op	      25 allocs/op
+BenchmarkDNSExchangeHotCache-12    	   35222	      1692 ns/op	    1160 B/op	      25 allocs/op
+BenchmarkDNSExchangeHotCache-12    	   35374	      2074 ns/op	    1160 B/op	      25 allocs/op
+BenchmarkDNSExchangeHotCache-12    	   26512	      2378 ns/op	    1160 B/op	      25 allocs/op
+BenchmarkDNSClient/HotCache-12     	   61411	       941.2 ns/op	     496 B/op	      11 allocs/op
+BenchmarkDNSClient/HotCache-12     	   64675	      1196 ns/op	     496 B/op	      11 allocs/op
+BenchmarkDNSClient/HotCache-12     	   61737	      1043 ns/op	     496 B/op	      11 allocs/op
+BenchmarkDNSClient/HotCache-12     	   63940	       886.2 ns/op	     496 B/op	      11 allocs/op
+BenchmarkDNSClient/HotCache-12     	   69640	       841.4 ns/op	     496 B/op	      11 allocs/op
+BenchmarkDNSClient/ColdCacheDisabled-12         	   27746	      2428 ns/op	    1512 B/op	      34 allocs/op
+BenchmarkDNSClient/ColdCacheDisabled-12         	   26239	      2575 ns/op	    1512 B/op	      34 allocs/op
+BenchmarkDNSClient/ColdCacheDisabled-12         	   21668	      2642 ns/op	    1512 B/op	      34 allocs/op
+BenchmarkDNSClient/ColdCacheDisabled-12         	   26652	      2427 ns/op	    1512 B/op	      34 allocs/op
+BenchmarkDNSClient/ColdCacheDisabled-12         	   25419	      2272 ns/op	    1512 B/op	      34 allocs/op
+BenchmarkDNSClient/ParallelHotCache-12          	   78783	       743.9 ns/op	         0.0000127 transport-calls/op	     496 B/op	      11 allocs/op
+BenchmarkDNSClient/ParallelHotCache-12          	   81901	       726.8 ns/op	         0.0000122 transport-calls/op	     496 B/op	      11 allocs/op
+BenchmarkDNSClient/ParallelHotCache-12          	   77938	       778.5 ns/op	         0.0000128 transport-calls/op	     496 B/op	      11 allocs/op
+BenchmarkDNSClient/ParallelHotCache-12          	   74683	       726.3 ns/op	         0.0000134 transport-calls/op	     496 B/op	      11 allocs/op
+BenchmarkDNSClient/ParallelHotCache-12          	   77962	       692.4 ns/op	         0.0000128 transport-calls/op	     496 B/op	      11 allocs/op
+PASS
+ok  	github.com/sagernet/sing-box/dns	1.329s

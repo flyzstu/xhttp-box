@@ -44,6 +44,7 @@ icon: material/alert-decagram
     "default_interface": "",
     "default_mark": 0,
     "find_process": false,
+    "cache_static_decisions": false,
     "find_neighbor": false,
     "dhcp_lease_files": [],
     "default_http_client": "",
@@ -123,6 +124,12 @@ icon: material/alert-decagram
     仅支持 Linux、Windows 和 macOS。
 
 在没有 `process_name`、`process_path`、`package_name`、`user` 或 `user_id` 规则时启用进程搜索以输出日志。
+
+#### cache_static_decisions
+
+缓存连续至少八条静态终止规则的匹配决策。默认关闭：重复目标可以获益，但冷 miss 会增加哈希与存储开销。每个路由器的内存缓存最多保存 4096 项。
+
+涉及进程、来源地址/端口、IP/DNS、规则集、网络状态、逻辑规则、嗅探或显式解析时使用原路径。动作与出站选择仍逐连接执行。重载创建新缓存；网络重置清空缓存。
 
 #### find_neighbor
 
