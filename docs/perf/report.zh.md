@@ -15,7 +15,7 @@
 | P3 | 首包 gate、轻量 TLS SNI、差分测试与 fuzz | `d979da3aeb` |
 | P4 | 按需进程查询、规则候选过滤、网络项优化 | `1c6a06d4a6` |
 | P5 | 保守静态路由决策缓存、DNS 单飞重试 | `d41c68e7c5` |
-| P6 | 真实 TCP/UDP 回归、DNS 并发回归、本报告 | 待提交（当前工作树） |
+| P6 | 真实 TCP/UDP 回归、DNS 并发回归、本报告 | `abada5fd27` |
 
 P1–P4 的原始数据分别见 `baseline-*`、`fixed-*`、`p3-sniff.txt`、`p4-route.txt`。P5 和 P6 的数据见本报告末尾的原始输出索引。
 
@@ -29,7 +29,7 @@ P1–P4 的原始数据分别见 `baseline-*`、`fixed-*`、`p3-sniff.txt`、`p4
 
 路由决策缓存只缓存连续至少 8 条静态终止规则的“选中规则 index”，不缓存 action、outbound 或匹配副作用；进程、来源地址/端口、IP/DNS、规则集、网络状态、逻辑规则、未知 item、sniff、resolve 都是边界。容量为每路由器 4096 项；规则重载建立新缓存，网络重置清空缓存。
 
-缓存默认关闭，通过 `route.cache_static_decisions` 显式启用。64 条静态域名规则的热命中约 `727 ns/op / 984 B/op / 4 allocs/op`，原路径约 `8627 ns/op / 1488 B/op / 67 allocs/op`；冷 miss 缓存路径约 `9343 ns/op / 2325 B/op / 67 allocs/op`，原路径约 `9190 ns/op / 1940 B/op / 66 allocs/op`，约 1.9% 回退且多一次分配，因此不默认启用。
+缓存默认关闭，通过 `route.cache_static_decisions` 显式启用。五次采样取各指标中位数：64 条静态域名规则的热命中 `677.7 ns/op / 984 B/op / 4 allocs/op`，原路径 `8619 ns/op / 1488 B/op / 67 allocs/op`；冷 miss 缓存路径 `9378 ns/op / 2325 B/op / 67 allocs/op`，原路径 `9206 ns/op / 1939 B/op / 66 allocs/op`，约 1.9% 回退且多一次分配，因此不默认启用。
 
 DNS `beginExchange` 先查完整缓存，未命中后才取得 in-flight owner；等待者收到失败/拒绝后重新计算 key 并重新竞争 owner。TTL、response checker、消息 ID、EDNS、显式 resolve 和 DNS server selection 均保持原语义。P5 的单线程 Exchange hot-cache benchmark 为约 `1.7–2.4 µs/op`、`1160 B/op`、`25 allocs/op`；该项主要验证边界，不宣称 Lookup 热路径收益。
 
@@ -80,7 +80,23 @@ PERF_SOCKET_SAMPLES=32 go test ./route ./dns -run '^TestSocket' -count=1 -v
 PERF_SOCKET_LEGACY=1 PERF_SOCKET_SAMPLES=32 go test ./route ./dns -run '^TestSocket' -count=1 -v
 ```
 
-最后一轮还需要在提交 P6 前执行受影响包的完整 race/lint/diff 检查；raw 输出已经保留，旧树测试中的已知失败重试并发问题通过 `PERF_SOCKET_LEGACY=1` 记录而不掩盖。
+P6 最后一次代码修改后，以下检查全部通过：
+
+```text
+make schema
+go test ./route ./route/rule ./dns ./common/sniff ./option -count=1
+go test -race ./route ./route/rule ./dns ./common/sniff -count=1
+golangci-lint run ./route/... ./dns/... ./common/sniff/... ./option/...
+git diff --check
+```
+
+普通测试的五个包均通过；race 的四个包均通过；lint 为 `0 issues`；diff 检查无输出。旧树测试中的已知失败重试并发问题通过 `PERF_SOCKET_LEGACY=1` 记录而不掩盖。
+
+### 测量边界
+
+真实套接字测试调用生产 `actionSniff` 和 `matchRule`，再由夹具转发到本地目标，未覆盖完整 Box 的 inbound/outbound 管理器、动态出站选择和启动生命周期。29 条规则中的 sniff 被独立计时，剩余 28 条规则随后匹配；19 个规则集使用真实 headless matcher 和测试注册包装，动态规则集更新另外由 `TestStaticDecisionRuleSetReload` 验证。分片由连接包装器限制每次 Read 的长度，不模拟网络丢包、重传或 RTT。
+
+32 个样本的 P99 等于样本最大值；数据包含首次握手/调度开销，不能用于生产尾延迟承诺。TLS-1B、TLS-NoSNI、UDP DNS 和 QUIC 的真实连接测量未体现全面收益；这些回退保留在表中。没有收集用户私有流量，也没有声称完成远端或全 Box 部署验证。
 
 ## 原始输出索引
 
