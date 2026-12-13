@@ -14,6 +14,15 @@ import (
 )
 
 func (c *config) applyMetadata(request *http.Request, sessionID, sequence string) {
+	if sessionID != "" && sequence != "" && c.sessionPlacement == placementPath && c.seqPlacement == placementPath && !strings.HasSuffix(sessionID, "/") {
+		path := request.URL.Path
+		sep := "/"
+		if strings.HasSuffix(path, "/") {
+			sep = ""
+		}
+		request.URL.Path = path + sep + sessionID + "/" + sequence
+		return
+	}
 	applyMeta(request, c.sessionPlacement, c.sessionKey, sessionID)
 	applyMeta(request, c.seqPlacement, c.seqKey, sequence)
 }
@@ -230,32 +239,62 @@ func (c *config) validPadding(request *http.Request) bool {
 	return len(value) >= int(c.padding.from) && len(value) <= int(c.padding.to)
 }
 
+// The default range is 100..1000. All values are immutable and can be
+// shared by concurrent requests. Keep the cache bounded for custom ranges.
+const cachedPaddingLimit = 1024
+
+var repeatPadding = strings.Repeat("X", cachedPaddingLimit)
+
+var tokenPadding = sync.OnceValue(func() *[cachedPaddingLimit + 1]string {
+	const alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+	// Every starting position is a rotation of the same 62-byte cycle.
+	var cycle [len(alphabet)]byte
+	var offsets [len(alphabet)]int
+	for i := range cycle {
+		pos := i * 37 % len(alphabet)
+		cycle[i] = alphabet[pos]
+		offsets[pos] = i
+	}
+	text := strings.Repeat(string(cycle[:]), 2*cachedPaddingLimit/len(cycle)+2)
+	table := new([cachedPaddingLimit + 1]string)
+	for length := 1; length <= cachedPaddingLimit; length++ {
+		start := offsets[length*17%len(alphabet)]
+		table[length] = tokenPrefix(text[start:start+length+length/2+8], length)
+	}
+	return table
+})
+
 func paddingValue(method string, length int) string {
 	if method != "tokenish" {
+		if length <= cachedPaddingLimit {
+			return repeatPadding[:length]
+		}
 		return strings.Repeat("X", length)
 	}
-	const alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-	// Base62 has a close-to-browser Huffman profile. Select the nearest length
-	// so the value falls into the configured compressed-byte range. The
-	// Huffman length grows with every byte, so binary search replaces the
-	// quadratic prefix scan.
-	value := make([]byte, length+length/2+8)
-	for index := range value {
-		value[index] = alphabet[(index*37+length*17)%len(alphabet)]
+	if length > 0 && length <= cachedPaddingLimit {
+		return tokenPadding()[length]
 	}
+	const alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+	var value strings.Builder
+	size := length + length/2 + 8
+	value.Grow(size)
+	for i := 0; i < size; i++ {
+		value.WriteByte(alphabet[(i*37+length*17)%len(alphabet)])
+	}
+	return tokenPrefix(value.String(), length)
+}
+
+func tokenPrefix(value string, length int) string {
 	low, high := 1, len(value)
 	for low < high {
-		middle := int(uint(low+high) >> 1)
-		if int(hpack.HuffmanEncodeLength(string(value[:middle]))) >= length {
+		middle := low + (high-low)/2
+		if int(hpack.HuffmanEncodeLength(value[:middle])) >= length {
 			high = middle
 		} else {
 			low = middle + 1
 		}
 	}
-	if int(hpack.HuffmanEncodeLength(string(value[:low]))) >= length {
-		return string(value[:low])
-	}
-	return string(value)
+	return value[:low]
 }
 
 func (c *config) fillStreamRequest(request *http.Request, sessionID string) {
@@ -274,7 +313,7 @@ func (c *config) fillPacketRequest(request *http.Request, sessionID string, sequ
 		c.fillHeaderPayload(request.Header, c.dataKey, payload)
 	case placementCookie:
 		for index, chunk := range c.splitEncodedPayload(payload) {
-			request.AddCookie(&http.Cookie{Name: fmt.Sprintf("%s_%d", c.dataKey, index), Value: chunk})
+			request.AddCookie(&http.Cookie{Name: c.dataKey + "_" + strconv.Itoa(index), Value: chunk})
 		}
 	default:
 		request.Body = &payloadBody{payload: payload}
@@ -302,7 +341,7 @@ func (b *payloadBody) Close() error { return nil }
 
 func (c *config) fillHeaderPayload(header http.Header, key string, payload []byte) {
 	for index, chunk := range c.splitEncodedPayload(payload) {
-		header.Set(fmt.Sprintf("%s-%d", key, index), chunk)
+		header.Set(key+"-"+strconv.Itoa(index), chunk)
 	}
 }
 
@@ -369,7 +408,7 @@ func (c *config) extractPacketPayload(request *http.Request, maxSize int) ([]byt
 func decodeHeaderPayload(request *http.Request, key string) ([]byte, error) {
 	var encoded strings.Builder
 	for index := 0; ; index++ {
-		value := request.Header.Get(fmt.Sprintf("%s-%d", key, index))
+		value := request.Header.Get(key + "-" + strconv.Itoa(index))
 		if value == "" {
 			break
 		}
@@ -382,9 +421,12 @@ func decodeHeaderPayload(request *http.Request, key string) ([]byte, error) {
 }
 
 func decodeCookiePayload(request *http.Request, key string) ([]byte, error) {
+	if request.Header.Get("Cookie") == "" {
+		return nil, nil
+	}
 	var encoded strings.Builder
 	for index := 0; ; index++ {
-		cookie, _ := request.Cookie(fmt.Sprintf("%s_%d", key, index))
+		cookie, _ := request.Cookie(key + "_" + strconv.Itoa(index))
 		if cookie == nil {
 			break
 		}

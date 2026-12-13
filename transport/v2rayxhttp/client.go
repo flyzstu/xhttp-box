@@ -109,7 +109,8 @@ func newClientTarget(dialer N.Dialer, serverAddr M.Socksaddr, config *config, tl
 					DialTLSContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
 						return tlsDialer.DialTLSContext(ctx, serverAddr)
 					},
-					DisableKeepAlives: true,
+					// Sequential packet uploads can share the TLS connection.
+					DisableKeepAlives: resolvedMode(config.mode, isRealityClient(tlsConfig), false) != "packet-up",
 					MaxIdleConns:      64, MaxIdleConnsPerHost: 64, IdleConnTimeout: 30 * time.Minute,
 				}
 			}
@@ -141,10 +142,19 @@ func newClientTarget(dialer N.Dialer, serverAddr M.Socksaddr, config *config, tl
 func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	uploadClient := c.upload.xmux.acquireConnection()
+	if uploadClient == nil {
+		cancel()
+		return nil, net.ErrClosed
+	}
 	downloadTarget, downloadClient := c.upload, uploadClient
 	if c.download != nil {
 		downloadTarget = c.download
 		downloadClient = c.download.xmux.acquireConnection()
+		if downloadClient == nil {
+			c.upload.xmux.doneConnection(uploadClient)
+			cancel()
+			return nil, net.ErrClosed
+		}
 	}
 	closeXMuxClients := func() {
 		c.upload.xmux.doneConnection(uploadClient)
@@ -359,29 +369,33 @@ type packetWriter struct {
 	packets    chan []byte
 	closed     chan struct{}
 	once       sync.Once
-	access     sync.Mutex
+	done       chan struct{}
 	err        error
 	scratch    [4096]byte
 }
 
 func newPacketWriter(ctx context.Context, target *clientTarget, xmuxClient *xmuxClient, sessionID string) *packetWriter {
-	writer := &packetWriter{ctx: ctx, target: target, xmuxClient: xmuxClient, sessionID: sessionID, packets: make(chan []byte, target.config.maxBufferedPosts), closed: make(chan struct{})}
+	writer := &packetWriter{ctx: ctx, target: target, xmuxClient: xmuxClient, sessionID: sessionID, packets: make(chan []byte, target.config.maxBufferedPosts), closed: make(chan struct{}), done: make(chan struct{})}
 	go writer.run()
 	return writer
 }
 
 func (w *packetWriter) Write(payload []byte) (int, error) {
-	w.access.Lock()
-	err := w.err
-	w.access.Unlock()
-	if err != nil {
-		return 0, err
+	select {
+	case <-w.done:
+		return 0, w.err
+	case <-w.closed:
+		return 0, net.ErrClosed
+	default:
 	}
 	copyPayload := acquirePacketBuffer(len(payload))
 	copy(copyPayload, payload)
 	select {
 	case w.packets <- copyPayload:
 		return len(payload), nil
+	case <-w.done:
+		releasePacketBuffer(copyPayload)
+		return 0, w.err
 	case <-w.closed:
 		releasePacketBuffer(copyPayload)
 		return 0, net.ErrClosed
@@ -393,7 +407,16 @@ func (w *packetWriter) Write(payload []byte) (int, error) {
 func (w *packetWriter) Close() error { w.once.Do(func() { close(w.closed) }); return nil }
 func (w *packetWriter) run() {
 	var sequence uint64
-	var remainder []byte
+	// Publish the final error before waking any writers blocked on a full queue.
+	w.err = net.ErrClosed
+	defer close(w.done)
+	var timer *time.Timer
+	var remainder, backing []byte
+	defer func() {
+		if backing != nil {
+			releasePacketBuffer(backing)
+		}
+	}()
 	for {
 		var first []byte
 		if remainder != nil {
@@ -411,12 +434,22 @@ func (w *packetWriter) run() {
 		}
 		limit := w.target.config.scMaxPost.random()
 		payload := first
+		if backing == nil {
+			backing = first
+		}
 		// Coalesce already queued writes into the same post. A single write is
 		// sent in place, so the common path copies the payload only once in
 		// Write instead of once here as well.
 		for len(payload) < limit {
 			select {
 			case next := <-w.packets:
+				if len(next) > cap(payload)-len(payload) {
+					grown := acquirePacketBuffer(max(2*len(payload), len(payload)+len(next)))
+					copy(grown, payload)
+					releasePacketBuffer(backing)
+					backing = grown
+					payload = grown[:len(payload)]
+				}
 				payload = append(payload, next...)
 				releasePacketBuffer(next)
 			default:
@@ -425,25 +458,40 @@ func (w *packetWriter) run() {
 		}
 	flush:
 		if len(payload) > limit {
-			remainder = acquirePacketBuffer(len(payload) - limit)
-			copy(remainder, payload[limit:])
+			// Keep one allocation for the whole write, advancing through it per POST.
+			remainder = payload[limit:]
 			payload = payload[:limit]
 		}
 		if !w.target.xmux.consumePacketRequest(w.xmuxClient) {
 			w.xmuxClient = w.target.xmux.acquireRequest()
+			if w.xmuxClient == nil {
+				return
+			}
+		}
+		// Pace request starts. Count time spent uploading and awaiting the
+		// response toward the interval without overlapping POSTs.
+		interval := time.Duration(w.target.config.scMinInterval.random()) * time.Millisecond
+		if interval > 0 {
+			if timer == nil {
+				timer = time.NewTimer(interval)
+			} else {
+				timer.Reset(interval)
+			}
 		}
 		err := w.target.sendPacket(w.ctx, w.xmuxClient.transport, w.sessionID, sequence, payload, w.scratch[:])
-		releasePacketBuffer(payload)
+		if remainder == nil {
+			releasePacketBuffer(backing)
+			backing = nil
+		}
 		if err != nil {
-			w.access.Lock()
+			if timer != nil {
+				timer.Stop()
+			}
 			w.err = err
-			w.access.Unlock()
 			return
 		}
 		sequence++
-		interval := time.Duration(w.target.config.scMinInterval.random()) * time.Millisecond
 		if interval > 0 {
-			timer := time.NewTimer(interval)
 			select {
 			case <-timer.C:
 			case <-w.closed:

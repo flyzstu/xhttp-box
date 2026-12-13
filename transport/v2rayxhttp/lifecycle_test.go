@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sagernet/sing-box/common/dialer"
@@ -267,4 +268,117 @@ func (c *trackingConn) Close() error {
 	err := c.Conn.Close()
 	c.once.Do(c.onClose)
 	return err
+}
+
+type blockedUpload struct{ fail chan struct{} }
+
+func (b blockedUpload) RoundTrip(*http.Request) (*http.Response, error) {
+	<-b.fail
+	return nil, io.ErrUnexpectedEOF
+}
+
+func TestPacketWriterFailureWakesBlockedWriter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tr := blockedUpload{make(chan struct{})}
+		m := newXMuxManager(xmuxConfig{}, func() http.RoundTripper { return tr })
+		cfg, err := newConfig(option.V2RayXHTTPOptions{Mode: "packet-up", SCMaxBufferedPosts: 1})
+		require.NoError(t, err)
+		target := &clientTarget{config: cfg, xmux: m, requestURL: "http://localhost/"}
+		w := newPacketWriter(t.Context(), target, m.acquireConnection(), "id")
+		defer w.Close()
+		_, err = w.Write([]byte("first"))
+		require.NoError(t, err)
+		synctest.Wait()
+		_, err = w.Write([]byte("queued"))
+		require.NoError(t, err)
+		result := make(chan error, 1)
+		go func() { _, err := w.Write([]byte("blocked")); result <- err }()
+		synctest.Wait()
+		require.Empty(t, result)
+		close(tr.fail)
+		synctest.Wait()
+		require.Len(t, result, 1)
+		require.ErrorIs(t, <-result, io.ErrUnexpectedEOF)
+	})
+}
+
+func TestServerCloseClearsSessions(t *testing.T) {
+	s, err := NewServer(t.Context(), logger.NOP(), option.V2RayXHTTPOptions{}, nil, echoHandler{})
+	require.NoError(t, err)
+	session := s.session("pending")
+	require.Nil(t, session.packets)
+	require.NoError(t, s.Close())
+	_, found := s.sessions.Load("pending")
+	require.False(t, found)
+	require.Nil(t, s.session("later"))
+}
+
+func TestPacketWriterSplitsLargeWrites(t *testing.T) {
+	client, _ := newLifecycleTransport(t, "packet-up", nil)
+	conn, err := client.DialContext(t.Context())
+	require.NoError(t, err)
+	defer conn.Close()
+	payload := bytes.Repeat([]byte("0123456789abcdefg"), 5000)
+	_, err = conn.Write(payload)
+	require.NoError(t, err)
+	result := make([]byte, len(payload))
+	_, err = io.ReadFull(conn, result)
+	require.NoError(t, err)
+	require.Equal(t, payload, result)
+}
+
+type pacedUpload struct{ starts chan time.Time }
+
+func (p pacedUpload) RoundTrip(r *http.Request) (*http.Response, error) {
+	p.starts <- time.Now()
+	_ = r.Body.Close()
+	time.Sleep(20 * time.Millisecond)
+	return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+}
+
+func TestPacketWriterPacesRequestStarts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tr := pacedUpload{make(chan time.Time, 2)}
+		m := newXMuxManager(xmuxConfig{}, func() http.RoundTripper { return tr })
+		cfg, err := newConfig(option.V2RayXHTTPOptions{Mode: "packet-up", SCMaxEachPostBytes: option.V2RayXHTTPRange{From: 1, To: 1}, SCMinPostsIntervalMS: option.V2RayXHTTPRange{From: 30, To: 30}})
+		require.NoError(t, err)
+		target := &clientTarget{config: cfg, xmux: m, requestURL: "http://localhost/"}
+		w := newPacketWriter(t.Context(), target, m.acquireConnection(), "id")
+		defer func() { _ = w.Close(); <-w.done }()
+		_, err = w.Write([]byte("ab"))
+		require.NoError(t, err)
+		first, second := <-tr.starts, <-tr.starts
+		require.Equal(t, 30*time.Millisecond, second.Sub(first))
+	})
+}
+
+type slowUpload struct {
+	starts chan time.Time
+	delay  time.Duration
+}
+
+func (s slowUpload) RoundTrip(r *http.Request) (*http.Response, error) {
+	s.starts <- time.Now()
+	_ = r.Body.Close()
+	time.Sleep(s.delay)
+	return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+}
+
+// When a POST response takes longer than the pacing interval, the timer has
+// already fired by the time the response completes, so request starts must be
+// spaced by the response duration rather than overlapping the uploads.
+func TestPacketWriterPacesByResponseTimeWhenUploadExceedsInterval(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tr := slowUpload{make(chan time.Time, 2), 50 * time.Millisecond}
+		m := newXMuxManager(xmuxConfig{}, func() http.RoundTripper { return tr })
+		cfg, err := newConfig(option.V2RayXHTTPOptions{Mode: "packet-up", SCMaxEachPostBytes: option.V2RayXHTTPRange{From: 1, To: 1}, SCMinPostsIntervalMS: option.V2RayXHTTPRange{From: 30, To: 30}})
+		require.NoError(t, err)
+		target := &clientTarget{config: cfg, xmux: m, requestURL: "http://localhost/"}
+		w := newPacketWriter(t.Context(), target, m.acquireConnection(), "id")
+		defer func() { _ = w.Close(); <-w.done }()
+		_, err = w.Write([]byte("ab"))
+		require.NoError(t, err)
+		first, second := <-tr.starts, <-tr.starts
+		require.Equal(t, 50*time.Millisecond, second.Sub(first))
+	})
 }

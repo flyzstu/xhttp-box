@@ -132,3 +132,46 @@ func TestResponsePadding(t *testing.T) {
 		require.InDelta(t, 12, hpack.HuffmanEncodeLength(value), 2)
 	})
 }
+
+// The packet-up combined path placement must round-trip through
+// extractMetadata, including the sequence-only and empty-sequence boundaries.
+func TestApplyMetadataPathRoundTrip(t *testing.T) {
+	config, err := newConfig(option.V2RayXHTTPOptions{Path: "/xhttp"})
+	require.NoError(t, err)
+	// Default placements: session and seq both on the path.
+	request := httptest.NewRequest(http.MethodPost, "http://example.com/xhttp/", nil)
+	config.applyMetadata(request, "session", "7")
+	require.Equal(t, "/xhttp/session/7", request.URL.Path)
+	sessionID, sequence := config.extractMetadata(request)
+	require.Equal(t, "session", sessionID)
+	require.Equal(t, "7", sequence)
+	// Path with no trailing slash.
+	request = httptest.NewRequest(http.MethodPost, "http://example.com/xhttp", nil)
+	config.applyMetadata(request, "session", "7")
+	require.Equal(t, "/xhttp/session/7", request.URL.Path)
+	sessionID, sequence = config.extractMetadata(request)
+	require.Equal(t, "session", sessionID)
+	require.Equal(t, "7", sequence)
+	// Stream requests carry an empty sequence and use the split placements.
+	request = httptest.NewRequest(http.MethodGet, "http://example.com/xhttp/", nil)
+	config.applyMetadata(request, "session", "")
+	require.Equal(t, "/xhttp/session", request.URL.Path)
+	sessionID, sequence = config.extractMetadata(request)
+	require.Equal(t, "session", sessionID)
+	require.Empty(t, sequence)
+}
+func TestPaddingWireCompatibility(t *testing.T) {
+	const alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+	for size := 1; size <= cachedPaddingLimit+32; size++ {
+		data := make([]byte, size+size/2+8)
+		for i := range data {
+			data[i] = alphabet[(i*37+size*17)%len(alphabet)]
+		}
+		value := paddingValue("tokenish", size)
+		require.NotEmpty(t, value)
+		require.Equal(t, string(data[:len(value)]), value)
+		require.GreaterOrEqual(t, int(hpack.HuffmanEncodeLength(value)), size)
+		require.Less(t, int(hpack.HuffmanEncodeLength(value[:len(value)-1])), size)
+		require.Equal(t, string(bytes.Repeat([]byte("X"), size)), paddingValue("repeat-x", size))
+	}
+}

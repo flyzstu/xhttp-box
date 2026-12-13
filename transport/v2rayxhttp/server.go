@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -39,6 +40,7 @@ type Server struct {
 	httpServer   *http.Server
 	packetServer io.Closer
 	sessions     sync.Map
+	closed       atomic.Bool
 	// sessionTimeout bounds an upload-only session that never receives its
 	// paired download request. It is a field rather than a package constant so
 	// lifecycle tests can exercise cleanup without waiting for the production
@@ -94,10 +96,14 @@ func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	}
 
 	if isUplink(request, sequence) && sessionID != "" {
-		session := s.session(sessionID)
 		if sequence == "" {
 			if s.config.mode != "auto" && s.config.mode != "stream-up" {
 				s.invalid(writer, request, http.StatusBadRequest, E.New("stream-up is not allowed"))
+				return
+			}
+			session := s.session(sessionID)
+			if session == nil {
+				writer.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
 			session.startStream(request.Body)
@@ -118,6 +124,11 @@ func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 			s.invalid(writer, request, http.StatusBadRequest, E.New("packet-up is not allowed"))
 			return
 		}
+		seq, err := strconv.ParseUint(sequence, 10, 64)
+		if err != nil {
+			s.invalid(writer, request, http.StatusBadRequest, E.New("invalid xhttp sequence"))
+			return
+		}
 		limit := s.config.scMaxPost.random()
 		payload, err := s.config.extractPacketPayload(request, limit)
 		if err != nil || len(payload) > limit {
@@ -125,12 +136,8 @@ func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 			s.invalid(writer, request, http.StatusBadRequest, E.New("invalid xhttp upload"))
 			return
 		}
-		seq, err := strconv.ParseUint(sequence, 10, 64)
-		if err != nil {
-			s.invalid(writer, request, http.StatusBadRequest, E.New("invalid xhttp sequence"))
-			return
-		}
-		if !session.push(packet{sequence: seq, payload: payload}) {
+		session := s.session(sessionID)
+		if session == nil || !session.push(packet{sequence: seq, payload: payload}) {
 			releasePacketBuffer(payload)
 			s.invalid(writer, request, http.StatusConflict, E.New("closed xhttp session"))
 			return
@@ -163,6 +170,9 @@ func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	var session *serverSession
 	if sessionID != "" {
 		session = s.session(sessionID)
+		if session == nil {
+			return
+		}
 		session.markConnected()
 		reader = session.reader
 	}
@@ -207,6 +217,9 @@ func isUplink(request *http.Request, sequence string) bool {
 }
 
 func (s *Server) session(id string) *serverSession {
+	if s.closed.Load() {
+		return nil
+	}
 	if existing, loaded := s.sessions.Load(id); loaded {
 		return existing.(*serverSession)
 	}
@@ -216,20 +229,25 @@ func (s *Server) session(id string) *serverSession {
 		session.close()
 		return actual.(*serverSession)
 	}
-	go func() {
-		timer := time.NewTimer(s.sessionTimeout)
-		defer timer.Stop()
-		select {
-		case <-timer.C:
-			s.closeSession(id, session)
-		case <-session.connected:
-		}
-	}()
+	// Close may have finished its sweep while the new session was constructed.
+	if s.closed.Load() {
+		s.closeSession(id, session)
+		return nil
+	}
+	// A download may already have paired with the published session.
+	session.expiryMu.Lock()
+	if !session.connected {
+		session.expiry = time.AfterFunc(s.sessionTimeout, func() {
+			if session.markConnected() {
+				s.closeSession(id, session)
+			}
+		})
+	}
+	session.expiryMu.Unlock()
 	return session
 }
 
 func (s *Server) closeSession(id string, session *serverSession) {
-	session.markConnected()
 	session.close()
 	s.sessions.CompareAndDelete(id, session)
 }
@@ -271,7 +289,8 @@ func (s *Server) Serve(listener net.Listener) error {
 }
 
 func (s *Server) Close() error {
-	s.sessions.Range(func(_, value any) bool { value.(*serverSession).close(); return true })
+	s.closed.Store(true)
+	s.sessions.Range(func(key, value any) bool { s.closeSession(key.(string), value.(*serverSession)); return true })
 	return common.Close(s.httpServer, s.packetServer)
 }
 
@@ -280,19 +299,21 @@ type packet struct {
 	payload  []byte
 }
 type serverSession struct {
-	reader      *io.PipeReader
-	writer      *io.PipeWriter
-	packets     chan packet
-	closed      chan struct{}
-	connected   chan struct{}
-	closeOnce   sync.Once
-	connectOnce sync.Once
+	reader     *io.PipeReader
+	writer     *io.PipeWriter
+	packets    chan packet
+	closed     chan struct{}
+	maxPackets int
+	expiryMu   sync.Mutex
+	expiry     *time.Timer
+	connected  bool
+	packetOnce sync.Once
+	closeOnce  sync.Once
 }
 
 func newServerSession(maxPackets int) *serverSession {
 	reader, writer := io.Pipe()
-	session := &serverSession{reader: reader, writer: writer, packets: make(chan packet, maxPackets), closed: make(chan struct{}), connected: make(chan struct{})}
-	go session.copyPackets()
+	session := &serverSession{reader: reader, writer: writer, maxPackets: maxPackets, closed: make(chan struct{})}
 	return session
 }
 
@@ -339,6 +360,8 @@ func (s *serverSession) copyPackets() {
 }
 
 func (s *serverSession) push(item packet) bool {
+	// Stream uploads use the pipe directly and never need a packet queue.
+	s.packetOnce.Do(func() { s.packets = make(chan packet, s.maxPackets); go s.copyPackets() })
 	select {
 	case s.packets <- item:
 		return true
@@ -350,7 +373,22 @@ func (s *serverSession) push(item packet) bool {
 func (s *serverSession) startStream(reader io.ReadCloser) {
 	go func() { _, _ = io.Copy(s.writer, reader); _ = reader.Close() }()
 }
-func (s *serverSession) markConnected() { s.connectOnce.Do(func() { close(s.connected) }) }
+
+// markConnected returns true only to the first caller, so a timer already
+// firing cannot expire a session after its download has arrived.
+func (s *serverSession) markConnected() bool {
+	s.expiryMu.Lock()
+	defer s.expiryMu.Unlock()
+	if s.connected {
+		return false
+	}
+	s.connected = true
+	if s.expiry != nil {
+		s.expiry.Stop()
+		s.expiry = nil
+	}
+	return true
+}
 func (s *serverSession) close() {
 	s.closeOnce.Do(func() { close(s.closed); _ = s.reader.Close(); _ = s.writer.Close(); s.markConnected() })
 }

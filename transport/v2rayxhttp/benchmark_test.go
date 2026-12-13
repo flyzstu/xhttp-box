@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/option"
@@ -223,4 +224,37 @@ func BenchmarkXHTTPParallel(b *testing.B) {
 			}
 		}
 	})
+}
+
+func BenchmarkXMuxPool(b *testing.B) {
+	for _, rotate := range []bool{false, true} {
+		name := "steady"
+		cfg := xmuxConfig{}
+		if rotate {
+			name = "rotate"
+			cfg.maxReuse = byteRange{1, 1}
+		}
+		b.Run(name, func(b *testing.B) {
+			m := newTestXMux(cfg)
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if rotate && i%1000 == 0 {
+					m.Close()
+					m = newTestXMux(cfg)
+				}
+				c := m.acquireConnection()
+				m.doneConnection(c)
+			}
+		})
+	}
+}
+
+func BenchmarkStreamSession(b *testing.B) {
+	s := &Server{config: &config{maxBufferedPosts: 30}, sessionTimeout: time.Minute}
+	b.ReportAllocs()
+	for range b.N {
+		session := s.session("stream")
+		session.markConnected()
+		s.closeSession("stream", session)
+	}
 }

@@ -85,3 +85,41 @@ func TestXMuxConfigValidation(t *testing.T) {
 	}, nil)
 	require.Error(t, err)
 }
+
+func TestXMuxRotationAndClose(t *testing.T) {
+	m := newTestXMux(xmuxConfig{maxReuse: byteRange{1, 1}})
+	first := m.acquireConnection()
+	for range 1000 {
+		c := m.acquireConnection()
+		m.doneConnection(c)
+	}
+	require.Len(t, m.clients, 1)
+	require.True(t, first.retired)
+	m.doneConnection(first)
+	last := m.clients[0]
+	m.Close()
+	require.Empty(t, m.clients)
+	require.Nil(t, m.acquireConnection())
+	require.Nil(t, m.acquireRequest())
+	require.False(t, m.consumePacketRequest(last))
+}
+// acquireRequest (packet-up) must return a client even when xmux is
+// unconfigured (maxConcurrency == 0) and another client holds a logical
+// connection: the eligible subset must ignore concurrency for packet requests.
+func TestXMuxPacketRequestWithZeroMaxConcurrency(t *testing.T) {
+	m := newTestXMux(xmuxConfig{})
+	a := m.acquireConnection()
+	require.NotNil(t, a)
+	b := m.acquireRequest()
+	require.NotNil(t, b)
+	require.Equal(t, a, b) // only one live client, still reused
+	budget := newTestXMux(xmuxConfig{maxConcurrency: byteRange{2, 2}})
+	c := budget.acquireConnection()
+	d := budget.acquireRequest()
+	require.NotNil(t, d)
+	require.Equal(t, c, d)
+	budget.doneConnection(c)
+	budget.Close()
+	m.doneConnection(a)
+	m.Close()
+}

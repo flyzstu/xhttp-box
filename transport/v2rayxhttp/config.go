@@ -253,8 +253,9 @@ func (c *config) newSessionID() string {
 	if c.sessionTable != "" && c.sessionLength.valid() {
 		length := c.sessionLength.random()
 		id := make([]byte, length)
-		for i := range id {
-			id[i] = c.sessionTable[c.randomTableIndex()]
+		_, _ = rand.Read(id)
+		for i, v := range id {
+			id[i] = c.sessionTable[int(v)%len(c.sessionTable)]
 		}
 		return string(id)
 	}
@@ -264,12 +265,6 @@ func (c *config) newSessionID() string {
 	raw[8] = raw[8]&0x3f | 0x80
 	encoded := hex.EncodeToString(raw[:])
 	return encoded[0:8] + "-" + encoded[8:12] + "-" + encoded[12:16] + "-" + encoded[16:20] + "-" + encoded[20:]
-}
-
-func (c *config) randomTableIndex() int {
-	var raw [1]byte
-	_, _ = rand.Read(raw[:])
-	return int(raw[0]) % len(c.sessionTable)
 }
 
 func (c *config) requestURL(scheme, host string) url.URL {

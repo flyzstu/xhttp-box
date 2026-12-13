@@ -79,6 +79,9 @@ func (m *xmuxManager) acquireConnection() *xmuxClient {
 	m.access.Lock()
 	defer m.access.Unlock()
 	client := m.pickLocked(true)
+	if client == nil {
+		return nil
+	}
 	client.running++
 	m.consumeRequestLocked(client)
 	return client
@@ -90,6 +93,9 @@ func (m *xmuxManager) acquireRequest() *xmuxClient {
 	m.access.Lock()
 	defer m.access.Unlock()
 	client := m.pickLocked(false)
+	if client == nil {
+		return nil
+	}
 	m.consumeRequestLocked(client)
 	return client
 }
@@ -105,8 +111,7 @@ func (m *xmuxManager) consumeRequest(client *xmuxClient) {
 func (m *xmuxManager) consumePacketRequest(client *xmuxClient) bool {
 	m.access.Lock()
 	defer m.access.Unlock()
-	now := time.Now()
-	if client.retired || client.remainingRequests == 0 || (!client.unusableAt.IsZero() && !now.Before(client.unusableAt)) {
+	if m.closed || client.retired || client.remainingRequests == 0 || (!client.unusableAt.IsZero() && !time.Now().Before(client.unusableAt)) {
 		client.retired = true
 		if client.running == 0 {
 			closeIdleConnections(client.transport)
@@ -135,31 +140,56 @@ func (m *xmuxManager) doneConnection(client *xmuxClient) {
 }
 
 func (m *xmuxManager) pickLocked(connection bool) *xmuxClient {
-	now := time.Now()
-	for _, client := range m.clients {
-		if !client.retired && (client.remainingReuse == 0 || client.remainingRequests == 0 || (!client.unusableAt.IsZero() && !now.Before(client.unusableAt))) {
-			client.retired = true
-			if client.running == 0 {
-				closeIdleConnections(client.transport)
+	if m.closed {
+		return nil
+	}
+	var now time.Time
+	if m.config.maxReusable.to > 0 {
+		now = time.Now()
+	}
+	// Retired clients remain owned by their live connections until doneConnection.
+	live := m.clients[:0]
+	eligible := 0
+	var client *xmuxClient
+	for _, c := range m.clients {
+		if c.retired {
+			continue
+		}
+		if c.remainingReuse == 0 || c.remainingRequests == 0 || (!c.unusableAt.IsZero() && !now.Before(c.unusableAt)) {
+			c.retired = true
+			if c.running == 0 {
+				closeIdleConnections(c.transport)
+			}
+			continue
+		}
+		live = append(live, c)
+		if !connection || m.maxConcurrency == 0 || c.running < m.maxConcurrency {
+			eligible++
+			client = c
+		}
+	}
+	clear(m.clients[len(live):])
+	m.clients = live
+	if eligible == 0 || len(live) < m.maxConnections {
+		return m.newClientLocked()
+	}
+	if eligible > 1 {
+		index := byteRange{to: int32(eligible - 1)}.random()
+		if eligible == len(live) {
+			client = live[index]
+		} else {
+			for _, c := range live {
+				if c.running >= m.maxConcurrency {
+					continue
+				}
+				if index == 0 {
+					client = c
+					break
+				}
+				index--
 			}
 		}
 	}
-	active := make([]*xmuxClient, 0, len(m.clients))
-	for _, client := range m.clients {
-		if !client.retired && (!connection || m.maxConcurrency == 0 || client.running < m.maxConcurrency) {
-			active = append(active, client)
-		}
-	}
-	activeCount := 0
-	for _, client := range m.clients {
-		if !client.retired {
-			activeCount++
-		}
-	}
-	if len(active) == 0 || (m.maxConnections > 0 && activeCount < m.maxConnections) {
-		return m.newClientLocked()
-	}
-	client := active[byteRange{from: 0, to: int32(len(active) - 1)}.random()]
 	if connection && client.remainingReuse > 0 {
 		client.remainingReuse--
 	}
@@ -192,6 +222,7 @@ func (m *xmuxManager) Close() {
 		client.retired = true
 		closeIdleConnections(client.transport)
 	}
+	m.clients = nil
 	m.access.Unlock()
 }
 
