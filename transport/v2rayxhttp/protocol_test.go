@@ -12,7 +12,6 @@ import (
 	"github.com/sagernet/sing-box/option"
 
 	"github.com/stretchr/testify/require"
-	"golang.org/x/net/http2/hpack"
 )
 
 func TestResolvedMode(t *testing.T) {
@@ -129,7 +128,7 @@ func TestResponsePadding(t *testing.T) {
 		config.applyResponsePadding(recorder)
 		value := recorder.Header().Get("X-Test-Padding")
 		require.NotEmpty(t, value)
-		require.InDelta(t, 12, hpack.HuffmanEncodeLength(value), 2)
+		require.InDelta(t, 12, huffmanEncodeLength(value), 2)
 	})
 }
 
@@ -171,8 +170,8 @@ func TestPaddingWireCompatibility(t *testing.T) {
 		value := paddingValue("tokenish", size)
 		require.NotEmpty(t, value)
 		require.Equal(t, string(data[:len(value)]), value)
-		require.GreaterOrEqual(t, int(hpack.HuffmanEncodeLength(value)), size)
-		require.Less(t, int(hpack.HuffmanEncodeLength(value[:len(value)-1])), size)
+		require.GreaterOrEqual(t, huffmanEncodeLength(value), size)
+		require.Less(t, huffmanEncodeLength(value[:len(value)-1]), size)
 		require.Equal(t, string(bytes.Repeat([]byte("X"), size)), paddingValue("repeat-x", size))
 	}
 }

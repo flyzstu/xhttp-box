@@ -9,8 +9,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-
-	"golang.org/x/net/http2/hpack"
 )
 
 func (c *config) applyMetadata(request *http.Request, sessionID, sequence string) {
@@ -233,7 +231,7 @@ func (c *config) validPadding(request *http.Request) bool {
 		value = extracted
 	}
 	if method == "tokenish" {
-		encodedLength := int(hpack.HuffmanEncodeLength(value))
+		encodedLength := huffmanEncodeLength(value)
 		return encodedLength >= int(c.padding.from)-2 && encodedLength <= int(c.padding.to)+2
 	}
 	return len(value) >= int(c.padding.from) && len(value) <= int(c.padding.to)
@@ -288,7 +286,7 @@ func tokenPrefix(value string, length int) string {
 	low, high := 1, len(value)
 	for low < high {
 		middle := low + (high-low)/2
-		if int(hpack.HuffmanEncodeLength(value[:middle])) >= length {
+		if huffmanEncodeLength(value[:middle]) >= length {
 			high = middle
 		} else {
 			low = middle + 1
