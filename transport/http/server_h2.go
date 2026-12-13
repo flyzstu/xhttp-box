@@ -219,9 +219,11 @@ func (h *httpHandler) serveConnect(ctx context.Context, writer http.ResponseWrit
 }
 
 func (h *httpHandler) serveForward(ctx context.Context, writer http.ResponseWriter, request *http.Request, source M.Socksaddr) {
-	// golang.org/x/net/http2 builds the request URL from :path only (internal/httpcommon.NewServerRequest);
-	// :scheme survives only as request.TLS, which it sets when :scheme is https and the served conn
-	// exposes ConnectionState, so on a plaintext conn the scheme is unknowable. quic-go/http3 sets URL.Scheme.
+	// The bundled HTTP/2 server builds request.URL from :path only (internal/httpcommon.NewServerRequest),
+	// and after the cleartext preface it moves :authority to Host while URL.Host stays empty: only a
+	// *tls.Conn keeps it (net/http unencryptedTLSConn). :scheme survives as request.TLS alone, which is
+	// nil on a cleartext connection, where http and https targets are therefore indistinguishable.
+	// quic-go/http3 sets URL.Scheme.
 	if request.URL.Scheme == "" {
 		if h.plaintext {
 			h.server.logger.ErrorContext(ctx, "process connection from ", source, ": forward request over cleartext HTTP/2")
@@ -234,7 +236,9 @@ func (h *httpHandler) serveForward(ctx context.Context, writer http.ResponseWrit
 			request.URL.Scheme = "http"
 		}
 	}
-	request.URL.Host = request.Host
+	if request.URL.Host == "" {
+		request.URL.Host = request.Host
+	}
 	destination, valid := forwardDestination(request)
 	if !valid {
 		h.server.logger.ErrorContext(ctx, "process connection from ", source, ": invalid forward target: ", request.URL.Scheme, "://", request.Host)
