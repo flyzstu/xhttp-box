@@ -82,6 +82,7 @@ func NewDefaultRule(ctx context.Context, logger log.ContextLogger, options optio
 	}
 	if len(options.Network) > 0 {
 		item := NewNetworkItem(options.Network)
+		rule.networkItem = item
 		rule.items = append(rule.items, item)
 		rule.allItems = append(rule.allItems, item)
 	}

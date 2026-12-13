@@ -19,6 +19,7 @@ type abstractDefaultRule struct {
 	destinationPortItems    []RuleItem
 	allItems                []RuleItem
 	ruleSetItem             *RuleSetItem
+	networkItem             *NetworkItem
 	invert                  bool
 	action                  adapter.RuleAction
 }

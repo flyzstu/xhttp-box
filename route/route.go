@@ -349,16 +349,37 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
 	metadata.PreMatch = true
 	continueResult := adapter.PreMatchResult{Action: adapter.PreMatchContinue}
 	packetDestination := metadata.Destination
+	processDestination := metadata.Destination
+	processOriginDestination := metadata.OriginDestination
+	searchProcess := func() {
+		query := metadata
+		query.Destination = processDestination
+		query.OriginDestination = processOriginDestination
+		r.searchProcessInfo(ctx, &query)
+		metadata.ProcessInfo = query.ProcessInfo
+	}
 	err := r.prepareMatchMetadata(ctx, &metadata)
 	if err != nil {
 		return continueResult
 	}
+	processSearched := metadata.ProcessInfo != nil
 	for currentRuleIndex, currentRule := range r.rules {
 		metadata.ResetRuleCache()
-		if !currentRule.Match(&metadata) {
+		if !processSearched && r.processSearcher != nil && R.NeedsProcess(currentRule, &metadata) {
+			searchProcess()
+			processSearched = true
+		}
+		if !R.MatchCandidate(currentRule, &metadata) || !currentRule.Match(&metadata) {
 			continue
 		}
 		r.logger.DebugContext(ctx, "pre-match[", currentRuleIndex, R.MatchLogTail(currentRule), currentRule.Action())
+		if !processSearched {
+			switch currentRule.Action().(type) {
+			case *R.RuleActionRoute, *R.RuleActionBypass, *R.RuleActionResolve:
+				searchProcess()
+				processSearched = true
+			}
+		}
 		switch action := currentRule.Action().(type) {
 		case *R.RuleActionSniff:
 			if metadata.Network == N.NetworkICMP {
@@ -450,6 +471,9 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
 		default:
 			return continueResult
 		}
+	}
+	if !processSearched {
+		searchProcess()
 	}
 	return r.preMatchFlow(ctx, &metadata, packetDestination, nil, "")
 }
@@ -565,7 +589,6 @@ func (r *Router) preMatchFlow(ctx context.Context, metadata *adapter.InboundCont
 }
 
 func (r *Router) prepareMatchMetadata(ctx context.Context, metadata *adapter.InboundContext) error {
-	r.searchProcessInfo(ctx, metadata)
 	if r.neighborResolver != nil && metadata.SourceMACAddress == nil && metadata.Source.Addr.IsValid() {
 		mac, macFound := r.neighborResolver.LookupMAC(metadata.Source.Addr)
 		if macFound {
@@ -619,6 +642,8 @@ func (r *Router) matchRule(
 	selectedRule adapter.Rule, selectedRuleIndex int,
 	buffers []*buf.Buffer, packetBuffers []*N.PacketBuffer, fatalErr error,
 ) {
+	// Full connections expose process metadata to dialers and trackers.
+	r.searchProcessInfo(ctx, metadata)
 	fatalErr = r.prepareMatchMetadata(ctx, metadata)
 	if fatalErr != nil {
 		return

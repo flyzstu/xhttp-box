@@ -15,9 +15,12 @@ type NetworkItem struct {
 }
 
 func NewNetworkItem(networks []string) *NetworkItem {
-	networkMap := make(map[string]bool)
-	for _, network := range networks {
-		networkMap[network] = true
+	var networkMap map[string]bool
+	if len(networks) != 1 {
+		networkMap = make(map[string]bool, len(networks))
+		for _, network := range networks {
+			networkMap[network] = true
+		}
 	}
 	return &NetworkItem{
 		networks:   networks,
@@ -26,6 +29,9 @@ func NewNetworkItem(networks []string) *NetworkItem {
 }
 
 func (r *NetworkItem) Match(metadata *adapter.InboundContext) bool {
+	if len(r.networks) == 1 {
+		return r.networks[0] == metadata.Network
+	}
 	return r.networkMap[metadata.Network]
 }
 
