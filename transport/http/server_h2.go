@@ -37,71 +37,52 @@ func (r *Reader) isHTTP2Preface() (bool, error) {
 	return string(preface) == http2Preface, nil
 }
 
-type connectionStater interface {
-	ConnectionState() tls.ConnectionState
-}
-
-type statedConn struct {
-	net.Conn
-	stater connectionStater
-}
-
-func (c *statedConn) ConnectionState() tls.ConnectionState {
-	return c.stater.ConnectionState()
-}
-
 func (s *Server) serveHTTP2(ctx context.Context, conn net.Conn, reader *Reader, handler Handler, source M.Socksaddr, onClose N.CloseHandlerFunc) {
 	serveConn := reader.cachedConn(conn)
-	stater, isStater := conn.(connectionStater)
-	if isStater && serveConn != conn {
-		serveConn = &statedConn{Conn: serveConn, stater: stater}
-	}
+	// The connection is handed to the bundled server as it is. A TLS conn
+	// stays a *tls.Conn so conn.serve runs its TLS branch: that branch is the
+	// only way a negotiated "h2" is served, and it is what sets Request.TLS.
+	// A cleartext conn stays without ConnectionState so conn.serve takes the
+	// UnencryptedHTTP2 branch instead: any conn answering ConnectionState
+	// would look like TLS there, and the negotiated h2 would be dropped as an
+	// HTTP/1 connection. serveConn differs from conn only when the preface
+	// peek left bytes in the reader.
+	_, isTLS := serveConn.(*tls.Conn)
+	closed := make(chan struct{})
+	var closeOnce sync.Once
 	server := &http.Server{
 		Handler: &httpHandler{
 			server:    s,
 			handler:   handler,
 			source:    source,
-			plaintext: !isStater,
+			plaintext: !isTLS,
 		},
 		Protocols:      s.http2Protocols,
 		HTTP2:          s.http2Config,
 		MaxHeaderBytes: maxHeaderBytes,
 		IdleTimeout:    s.http2IdleTimeout,
+		// (*http.Server).Serve serves the connection on its own goroutine and
+		// returns after Accept reports net.ErrClosed, so completion is tracked
+		// by the connection state instead of the Serve return value. The
+		// bundled HTTP/2 server reports StateClosed itself; a hijacked stream
+		// leaves the connection open, so it is not a completion signal.
+		ConnState: func(_ net.Conn, state http.ConnState) {
+			if state == http.StateClosed {
+				closeOnce.Do(func() { close(closed) })
+			}
+		},
 		BaseContext: func(net.Listener) context.Context {
 			return ctx
 		},
 	}
-	// Serve one h2 connection. UnencryptedHTTP2 without HTTP1:
-	// conn.serve peeks the client preface and hands the connection to the
-	// bundled HTTP/2 implementation (prior knowledge), so this works for both
-	// plaintext and TLS-terminated connections; Request.TLS comes from
-	// statedConn.ConnectionState.
-	// (*http.Server).Serve serves the connection on its own goroutine and
-	// returns after Accept reports net.ErrClosed, so completion is tracked by
-	// the connection Close instead of the Serve return value: conn.serve always
-	// closes the connection before it finishes.
-	wrapped := &closeNotifyConn{Conn: serveConn, done: make(chan struct{})}
 	go func() {
 		// Serve returns net.ErrClosed once singleConnListener is exhausted.
-		_ = server.Serve(&singleConnListener{conn: wrapped})
+		_ = server.Serve(&singleConnListener{conn: serveConn})
 	}()
-	<-wrapped.done
+	<-closed
 	if onClose != nil {
 		onClose(nil)
 	}
-}
-
-// closeNotifyConn signals done when the connection is closed.
-type closeNotifyConn struct {
-	net.Conn
-	closeOnce sync.Once
-	done      chan struct{}
-}
-
-func (c *closeNotifyConn) Close() error {
-	err := c.Conn.Close()
-	c.closeOnce.Do(func() { close(c.done) })
-	return err
 }
 
 // singleConnListener yields exactly one connection, then fails Accept with

@@ -16,8 +16,11 @@ type http2ClientConn struct {
 // scheme "http" with Protocols{UnencryptedHTTP2}: dialConn then hands the
 // freshly dialed conn to the bundled HTTP/2 code with prior knowledge. The
 // transport's DialContext supplies our conn; later dials fail because this
-// transport is only used to borrow connections.
+// transport is only used to borrow connections, and is copied because the
+// dialer it has to carry belongs to this connection alone: mutating the
+// shared transport would route every later dial through a stale connection.
 func newHTTP2ClientConn(transport *http.Transport, conn net.Conn) (*http2ClientConn, error) {
+	transport = transport.Clone()
 	borrowed := false
 	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		if !borrowed {
