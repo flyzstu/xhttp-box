@@ -1,0 +1,76 @@
+== fixed-sniff cmd: go test ./common/sniff -run '^$' -bench . -benchmem -count 5
+tree: 500d3ca9f6 (P2 fixed: PeekStream rewind + HTTP truncation retry + lazy rule strings)
+date: 2026-12-13T19:21:39+08:00
+go: go version go1.26.12 linux/amd64
+goos: linux
+goarch: amd64
+pkg: github.com/sagernet/sing-box/common/sniff
+cpu: Intel(R) Core(TM) i5-10400 CPU @ 2.90GHz
+BenchmarkPeekStream/TLS-12         	    6835	    169610 ns/op	         1.000 identify-rate	   20782 B/op	      72 allocs/op
+BenchmarkPeekStream/TLS-12         	    7021	    170622 ns/op	         1.000 identify-rate	   20781 B/op	      72 allocs/op
+BenchmarkPeekStream/TLS-12         	    7258	    168512 ns/op	         1.000 identify-rate	   20783 B/op	      72 allocs/op
+BenchmarkPeekStream/TLS-12         	    7027	    166128 ns/op	         1.000 identify-rate	   20777 B/op	      72 allocs/op
+BenchmarkPeekStream/TLS-12         	    7248	    168227 ns/op	         1.000 identify-rate	   20781 B/op	      72 allocs/op
+BenchmarkPeekStream/HTTP-12        	  315688	      3757 ns/op	         1.000 identify-rate	    7731 B/op	      36 allocs/op
+BenchmarkPeekStream/HTTP-12        	  331350	      3623 ns/op	         1.000 identify-rate	    7731 B/op	      36 allocs/op
+BenchmarkPeekStream/HTTP-12        	  330198	      3605 ns/op	         1.000 identify-rate	    7731 B/op	      36 allocs/op
+BenchmarkPeekStream/HTTP-12        	  337412	      3659 ns/op	         1.000 identify-rate	    7732 B/op	      36 allocs/op
+BenchmarkPeekStream/HTTP-12        	  297586	      3633 ns/op	         1.000 identify-rate	    7731 B/op	      36 allocs/op
+BenchmarkPeekStream/HTTP-HTTPOnly-12         	  529707	      2293 ns/op	         1.000 identify-rate	    5335 B/op	      16 allocs/op
+BenchmarkPeekStream/HTTP-HTTPOnly-12         	  499174	      2350 ns/op	         1.000 identify-rate	    5335 B/op	      16 allocs/op
+BenchmarkPeekStream/HTTP-HTTPOnly-12         	  512809	      2272 ns/op	         1.000 identify-rate	    5336 B/op	      16 allocs/op
+BenchmarkPeekStream/HTTP-HTTPOnly-12         	  534475	      2255 ns/op	         1.000 identify-rate	    5336 B/op	      16 allocs/op
+BenchmarkPeekStream/HTTP-HTTPOnly-12         	  536899	      2252 ns/op	         1.000 identify-rate	    5336 B/op	      16 allocs/op
+BenchmarkPeekStream/DNS-12                   	  279480	      4368 ns/op	         1.000 identify-rate	    8031 B/op	      54 allocs/op
+BenchmarkPeekStream/DNS-12                   	  275730	      4434 ns/op	         1.000 identify-rate	    8031 B/op	      54 allocs/op
+BenchmarkPeekStream/DNS-12                   	  263089	      4534 ns/op	         1.000 identify-rate	    8031 B/op	      54 allocs/op
+BenchmarkPeekStream/DNS-12                   	  283656	      4328 ns/op	         1.000 identify-rate	    8032 B/op	      54 allocs/op
+BenchmarkPeekStream/DNS-12                   	  276210	      4347 ns/op	         1.000 identify-rate	    8031 B/op	      54 allocs/op
+BenchmarkPeekStream/SSH-12                   	  176072	      6945 ns/op	         1.000 identify-rate	   13616 B/op	      92 allocs/op
+BenchmarkPeekStream/SSH-12                   	  178567	      7166 ns/op	         1.000 identify-rate	   13620 B/op	      92 allocs/op
+BenchmarkPeekStream/SSH-12                   	  179011	      7379 ns/op	         1.000 identify-rate	   13614 B/op	      92 allocs/op
+BenchmarkPeekStream/SSH-12                   	  180322	      6797 ns/op	         1.000 identify-rate	   13609 B/op	      92 allocs/op
+BenchmarkPeekStream/SSH-12                   	  178837	      6754 ns/op	         1.000 identify-rate	   13618 B/op	      92 allocs/op
+BenchmarkPeekStream/Unknown-12               	  128060	      9348 ns/op	         0 identify-rate	   15920 B/op	     131 allocs/op
+BenchmarkPeekStream/Unknown-12               	  129536	      9245 ns/op	         0 identify-rate	   15920 B/op	     131 allocs/op
+BenchmarkPeekStream/Unknown-12               	  128283	      9287 ns/op	         0 identify-rate	   15921 B/op	     131 allocs/op
+BenchmarkPeekStream/Unknown-12               	  128029	      9281 ns/op	         0 identify-rate	   15919 B/op	     131 allocs/op
+BenchmarkPeekStream/Unknown-12               	  123478	      9375 ns/op	         0 identify-rate	   15919 B/op	     131 allocs/op
+BenchmarkPeekStream/HTTP-Fragmented-16B-12   	   21679	     52946 ns/op	         1.000 identify-rate	   87373 B/op	     691 allocs/op
+BenchmarkPeekStream/HTTP-Fragmented-16B-12   	   23000	     51360 ns/op	         1.000 identify-rate	   87318 B/op	     691 allocs/op
+BenchmarkPeekStream/HTTP-Fragmented-16B-12   	   23470	     50866 ns/op	         1.000 identify-rate	   87241 B/op	     691 allocs/op
+BenchmarkPeekStream/HTTP-Fragmented-16B-12   	   23521	     51058 ns/op	         1.000 identify-rate	   87309 B/op	     691 allocs/op
+BenchmarkPeekStream/HTTP-Fragmented-16B-12   	   22224	     52927 ns/op	         1.000 identify-rate	   87264 B/op	     691 allocs/op
+BenchmarkPeekStream/TLS-Fragmented-64B-12    	    2160	    486803 ns/op	         1.000 identify-rate	  468069 B/op	    3386 allocs/op
+BenchmarkPeekStream/TLS-Fragmented-64B-12    	    2660	    449246 ns/op	         1.000 identify-rate	  467890 B/op	    3386 allocs/op
+BenchmarkPeekStream/TLS-Fragmented-64B-12    	    2688	    446829 ns/op	         1.000 identify-rate	  467919 B/op	    3386 allocs/op
+BenchmarkPeekStream/TLS-Fragmented-64B-12    	    2716	    471687 ns/op	         1.000 identify-rate	  467867 B/op	    3386 allocs/op
+BenchmarkPeekStream/TLS-Fragmented-64B-12    	    2671	    460163 ns/op	         1.000 identify-rate	  467943 B/op	    3386 allocs/op
+BenchmarkPeekStream/TLS-Fragmented-1B-12     	      69	  17376550 ns/op	         1.000 identify-rate	29145671 B/op	  216362 allocs/op
+BenchmarkPeekStream/TLS-Fragmented-1B-12     	      69	  17116571 ns/op	         1.000 identify-rate	29150177 B/op	  216364 allocs/op
+BenchmarkPeekStream/TLS-Fragmented-1B-12     	      72	  17722096 ns/op	         1.000 identify-rate	29155955 B/op	  216368 allocs/op
+BenchmarkPeekStream/TLS-Fragmented-1B-12     	      70	  17717490 ns/op	         1.000 identify-rate	29167361 B/op	  216374 allocs/op
+BenchmarkPeekStream/TLS-Fragmented-1B-12     	      63	  17582402 ns/op	         1.000 identify-rate	29155091 B/op	  216367 allocs/op
+BenchmarkPeekStream/HTTP-Fragmented-1B-12    	    1442	    883822 ns/op	         1.000 identify-rate	 1407091 B/op	   11639 allocs/op
+BenchmarkPeekStream/HTTP-Fragmented-1B-12    	    1282	    903805 ns/op	         1.000 identify-rate	 1408720 B/op	   11640 allocs/op
+BenchmarkPeekStream/HTTP-Fragmented-1B-12    	    1426	    832930 ns/op	         1.000 identify-rate	 1406369 B/op	   11639 allocs/op
+BenchmarkPeekStream/HTTP-Fragmented-1B-12    	    1443	   1096639 ns/op	         1.000 identify-rate	 1408291 B/op	   11640 allocs/op
+BenchmarkPeekStream/HTTP-Fragmented-1B-12    	    1419	   1043071 ns/op	         1.000 identify-rate	 1407981 B/op	   11640 allocs/op
+BenchmarkPeekStream/DNS-Fragmented-1B-12     	    3968	    319108 ns/op	         1.000 identify-rate	  493485 B/op	    4314 allocs/op
+BenchmarkPeekStream/DNS-Fragmented-1B-12     	    3931	    304624 ns/op	         1.000 identify-rate	  493510 B/op	    4314 allocs/op
+BenchmarkPeekStream/DNS-Fragmented-1B-12     	    4123	    299391 ns/op	         1.000 identify-rate	  493472 B/op	    4314 allocs/op
+BenchmarkPeekStream/DNS-Fragmented-1B-12     	    3985	    329305 ns/op	         1.000 identify-rate	  493496 B/op	    4314 allocs/op
+BenchmarkPeekStream/DNS-Fragmented-1B-12     	    4052	    349515 ns/op	         1.000 identify-rate	  493509 B/op	    4314 allocs/op
+BenchmarkPeekPacket/DNS-12                   	 3073448	       342.6 ns/op	     936 B/op	       3 allocs/op
+BenchmarkPeekPacket/DNS-12                   	 3704607	       327.6 ns/op	     936 B/op	       3 allocs/op
+BenchmarkPeekPacket/DNS-12                   	 3723544	       328.5 ns/op	     936 B/op	       3 allocs/op
+BenchmarkPeekPacket/DNS-12                   	 3737559	       324.4 ns/op	     936 B/op	       3 allocs/op
+BenchmarkPeekPacket/DNS-12                   	 2735109	       371.2 ns/op	     936 B/op	       3 allocs/op
+BenchmarkPeekPacket/QUIC-12                  	   57697	     22313 ns/op	   15755 B/op	     150 allocs/op
+BenchmarkPeekPacket/QUIC-12                  	   46569	     24513 ns/op	   15760 B/op	     150 allocs/op
+BenchmarkPeekPacket/QUIC-12                  	   59826	     21362 ns/op	   15758 B/op	     150 allocs/op
+BenchmarkPeekPacket/QUIC-12                  	   57186	     23138 ns/op	   15761 B/op	     150 allocs/op
+BenchmarkPeekPacket/QUIC-12                  	   59620	     20162 ns/op	   15759 B/op	     150 allocs/op
+PASS
+ok  	github.com/sagernet/sing-box/common/sniff	81.044s
+exit: 0

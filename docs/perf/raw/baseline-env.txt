@@ -1,9 +1,9 @@
 date: 2026-12-13T18:43:52+08:00
 baseline commit: aefa030a (production code unmodified)
 go version go1.26.12 linux/amd64
-GOFLAGS: 
-GOGC: 
-GOMAXPROCS: 
+GOFLAGS:
+GOGC:
+GOMAXPROCS:
 CPU(s):                                  12
 Model name:                              Intel(R) Core(TM) i5-10400 CPU @ 2.90GHz
 Thread(s) per core:                      2

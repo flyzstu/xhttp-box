@@ -4,7 +4,7 @@
 
 本报告对应仓库 `xhttp-box` 的六阶段性能工作。所有测试在本机回环地址运行，不连接外部目标、不采集用户流量、不访问 VPS；测试夹具创建本地 TCP/UDP 服务，并使用生产 `common/sniff`、路由规则匹配和 DNS 客户端代码。
 
-环境：Linux amd64，Intel(R) Core(TM) i5-10400 CPU @ 2.90GHz。Go benchmark 使用 `-benchmem -count 5`；真实套接字回归使用每个用例 32 次连接。原始完整输出保存在 [`docs/perf/raw/`](./raw/)。
+环境：Linux amd64，Intel(R) Core(TM) i5-10400 CPU @ 2.90GHz。Go benchmark 使用 `-benchmem`，各组重复 3 或 5 次，详见原始记录；真实套接字回归使用每个用例 32 次连接。原始完整输出保存在 [`docs/perf/raw/`](./raw/)。
 
 ## 阶段提交
 
@@ -24,6 +24,8 @@ P1–P4 的原始数据分别见 `baseline-*`、`fixed-*`、`p3-sniff.txt`、`p4
 - P2 修复了 `PeekStream` 多 sniffer 共用已消费 reader 的识别缺陷；P2 fixed 的多 sniffer HTTP/DNS/SSH 等识别率从基线的 0 提升为 1。TLS 轻量解析和分片重试为 P3 的主要收益来源。
 - P3 stream benchmark：TLS `168512 → 1534 ns/op`，DNS `4368 → 1215 ns/op`，SSH `6945 → 2431 ns/op`，Unknown `9287 → 2426 ns/op`；TLS-NoSNI 约 `500 ns/op`。这些是 sniff microbenchmark，不包含真实套接字建立。
 - P4 `BenchmarkPreMatchProcessDemand` 中位数 `445.5 ns/op`、`1056 B/op`、`5 allocs/op`、`0 process-lookups/op`；29 条规则的 HitLast 中位数 `3052 ns/op`、`592 B/op`、`28 allocs/op`，Miss 中位数 `2849 ns/op`、`688 B/op`、`26 allocs/op`。
+
+P4 仅在 PreMatch 阶段按需查询进程，完整连接仍为拨号和流量追踪收集进程信息。候选过滤主要依据网络类型。另一组 3 次采样（p4-route-full）中，29 条规则末条命中和未命中的中位数分别为 6982 和 6672 ns/op。两次运行差异较大，无法据此推断普通路由的稳定提速幅度。
 
 ## P5 结果与安全边界
 
@@ -100,6 +102,14 @@ git diff --check
 
 ## 原始输出索引
 
+- [`baseline-env.txt`](./raw/baseline-env.txt)
+- [`baseline-sniff.txt`](./raw/baseline-sniff.txt)
+- [`baseline-route.txt`](./raw/baseline-route.txt)
+- [`baseline-dns.txt`](./raw/baseline-dns.txt)
+- [`fixed-sniff.txt`](./raw/fixed-sniff.txt)
+- [`fixed-route.txt`](./raw/fixed-route.txt)
+- [`fixed-dns.txt`](./raw/fixed-dns.txt)
+- [`p4-route-full.txt`](./raw/p4-route-full.txt)
 - [`p3-sniff.txt`](./raw/p3-sniff.txt)
 - [`p4-route.txt`](./raw/p4-route.txt)
 - [`p5-route.txt`](./raw/p5-route.txt)

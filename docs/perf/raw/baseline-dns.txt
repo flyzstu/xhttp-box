@@ -1,0 +1,26 @@
+== baseline-dns cmd: go test ./dns -run '^$' -bench . -benchmem -count 3
+tree: f40eb41265 (aefa030a production + benchmarks)
+date: 2026-12-13T19:10:09+08:00
+go: go version go1.26.12 linux/amd64
+goos: linux
+goarch: amd64
+pkg: github.com/sagernet/sing-box/dns
+cpu: Intel(R) Core(TM) i5-10400 CPU @ 2.90GHz
+BenchmarkDNSClient/HotCache-12         	 1449615	       832.8 ns/op	     496 B/op	      11 allocs/op
+BenchmarkDNSClient/HotCache-12         	 1461000	       824.3 ns/op	     496 B/op	      11 allocs/op
+BenchmarkDNSClient/HotCache-12         	 1442376	       846.2 ns/op	     496 B/op	      11 allocs/op
+BenchmarkDNSClient/ColdCache-12        	  212862	      6341 ns/op	    2223 B/op	      44 allocs/op
+BenchmarkDNSClient/ColdCache-12        	  212965	      6027 ns/op	    2223 B/op	      43 allocs/op
+BenchmarkDNSClient/ColdCache-12        	  205008	      6050 ns/op	    2223 B/op	      43 allocs/op
+BenchmarkDNSClient/ColdCacheDisabled-12         	  521010	      2205 ns/op	    1512 B/op	      34 allocs/op
+BenchmarkDNSClient/ColdCacheDisabled-12         	  535768	      2220 ns/op	    1512 B/op	      34 allocs/op
+BenchmarkDNSClient/ColdCacheDisabled-12         	  503596	      2219 ns/op	    1512 B/op	      34 allocs/op
+BenchmarkDNSClient/ParallelSameDomain-12        	 1707758	       697.6 ns/op	         0.0000006 transport-calls/op	     496 B/op	      11 allocs/op
+BenchmarkDNSClient/ParallelSameDomain-12        	 1715539	       706.0 ns/op	         0.0000006 transport-calls/op	     496 B/op	      11 allocs/op
+BenchmarkDNSClient/ParallelSameDomain-12        	 1686139	       691.9 ns/op	         0.0000006 transport-calls/op	     496 B/op	      11 allocs/op
+BenchmarkDNSClient/ParallelHotCache-12          	 1757514	       704.2 ns/op	         0.0000006 transport-calls/op	     496 B/op	      11 allocs/op
+BenchmarkDNSClient/ParallelHotCache-12          	 1695249	       699.2 ns/op	         0.0000006 transport-calls/op	     496 B/op	      11 allocs/op
+BenchmarkDNSClient/ParallelHotCache-12          	 1711143	       711.5 ns/op	         0.0000006 transport-calls/op	     496 B/op	      11 allocs/op
+PASS
+ok  	github.com/sagernet/sing-box/dns	34.683s
+exit: 0

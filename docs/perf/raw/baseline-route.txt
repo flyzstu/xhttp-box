@@ -1,0 +1,107 @@
+== baseline-route cmd: go test ./route -run '^$' -bench . -benchmem -count 3
+tree: f40eb41265 (aefa030a production + benchmarks)
+date: 2026-12-13T19:08:11+08:00
+go: go version go1.26.12 linux/amd64
+goos: linux
+goarch: amd64
+pkg: github.com/sagernet/sing-box/route
+cpu: Intel(R) Core(TM) i5-10400 CPU @ 2.90GHz
+BenchmarkMatchRule/Rules5/HitAdsSet-12       	 1744570	       696.2 ns/op	     296 B/op	       7 allocs/op
+BenchmarkMatchRule/Rules5/HitAdsSet-12       	 1781583	       671.9 ns/op	     296 B/op	       7 allocs/op
+BenchmarkMatchRule/Rules5/HitAdsSet-12       	 1783095	       672.5 ns/op	     296 B/op	       7 allocs/op
+BenchmarkMatchRule/Rules5/HitFirstSet-12     	 1471890	       814.8 ns/op	     320 B/op	       8 allocs/op
+BenchmarkMatchRule/Rules5/HitFirstSet-12     	 1465320	       818.1 ns/op	     320 B/op	       8 allocs/op
+BenchmarkMatchRule/Rules5/HitFirstSet-12     	 1467229	       817.9 ns/op	     320 B/op	       8 allocs/op
+BenchmarkMatchRule/Rules5/Miss-12            	 2361352	       509.7 ns/op	     200 B/op	       5 allocs/op
+BenchmarkMatchRule/Rules5/Miss-12            	 2349871	       510.4 ns/op	     200 B/op	       5 allocs/op
+BenchmarkMatchRule/Rules5/Miss-12            	 2352272	       512.5 ns/op	     200 B/op	       5 allocs/op
+BenchmarkMatchRule/Rules5/MissIP-12          	 3428438	       352.2 ns/op	     128 B/op	       2 allocs/op
+BenchmarkMatchRule/Rules5/MissIP-12          	 3428268	       349.9 ns/op	     128 B/op	       2 allocs/op
+BenchmarkMatchRule/Rules5/MissIP-12          	 3452589	       360.6 ns/op	     128 B/op	       2 allocs/op
+BenchmarkMatchRule/Rules15/HitAdsSet-12      	 1768210	       685.1 ns/op	     296 B/op	       7 allocs/op
+BenchmarkMatchRule/Rules15/HitAdsSet-12      	 1680193	       706.1 ns/op	     296 B/op	       7 allocs/op
+BenchmarkMatchRule/Rules15/HitAdsSet-12      	 1765064	       677.8 ns/op	     296 B/op	       7 allocs/op
+BenchmarkMatchRule/Rules15/HitFirstSet-12    	 1461135	       837.7 ns/op	     320 B/op	       8 allocs/op
+BenchmarkMatchRule/Rules15/HitFirstSet-12    	 1451032	       824.0 ns/op	     320 B/op	       8 allocs/op
+BenchmarkMatchRule/Rules15/HitFirstSet-12    	 1454936	       823.0 ns/op	     320 B/op	       8 allocs/op
+BenchmarkMatchRule/Rules15/HitMiddle-12      	  712651	      1656 ns/op	     512 B/op	      16 allocs/op
+BenchmarkMatchRule/Rules15/HitMiddle-12      	  731996	      1641 ns/op	     512 B/op	      16 allocs/op
+BenchmarkMatchRule/Rules15/HitMiddle-12      	  731292	      1724 ns/op	     512 B/op	      16 allocs/op
+BenchmarkMatchRule/Rules15/HitRuleSetIP-12   	 1229654	       974.0 ns/op	     272 B/op	       6 allocs/op
+BenchmarkMatchRule/Rules15/HitRuleSetIP-12   	 1225190	       977.8 ns/op	     272 B/op	       6 allocs/op
+BenchmarkMatchRule/Rules15/HitRuleSetIP-12   	 1000000	      1012 ns/op	     272 B/op	       6 allocs/op
+BenchmarkMatchRule/Rules15/Miss-12           	  729939	      1609 ns/op	     440 B/op	      15 allocs/op
+BenchmarkMatchRule/Rules15/Miss-12           	  749049	      1620 ns/op	     440 B/op	      15 allocs/op
+BenchmarkMatchRule/Rules15/Miss-12           	  711901	      1620 ns/op	     440 B/op	      15 allocs/op
+BenchmarkMatchRule/Rules15/MissIP-12         	 1348126	       890.4 ns/op	     128 B/op	       2 allocs/op
+BenchmarkMatchRule/Rules15/MissIP-12         	 1353092	       884.1 ns/op	     128 B/op	       2 allocs/op
+BenchmarkMatchRule/Rules15/MissIP-12         	 1000000	      1013 ns/op	     128 B/op	       2 allocs/op
+BenchmarkMatchRule/Rules29/HitAdsSet-12      	 1597273	       723.3 ns/op	     296 B/op	       7 allocs/op
+BenchmarkMatchRule/Rules29/HitAdsSet-12      	 1759246	       678.1 ns/op	     296 B/op	       7 allocs/op
+BenchmarkMatchRule/Rules29/HitAdsSet-12      	 1775948	       674.6 ns/op	     296 B/op	       7 allocs/op
+BenchmarkMatchRule/Rules29/HitFirstSet-12    	 1465454	       819.3 ns/op	     320 B/op	       8 allocs/op
+BenchmarkMatchRule/Rules29/HitFirstSet-12    	 1464658	       817.5 ns/op	     320 B/op	       8 allocs/op
+BenchmarkMatchRule/Rules29/HitFirstSet-12    	 1453303	       822.2 ns/op	     320 B/op	       8 allocs/op
+BenchmarkMatchRule/Rules29/HitFirst-12       	  477780	      2508 ns/op	     568 B/op	      24 allocs/op
+BenchmarkMatchRule/Rules29/HitFirst-12       	  472213	      2512 ns/op	     568 B/op	      24 allocs/op
+BenchmarkMatchRule/Rules29/HitFirst-12       	  470509	      2516 ns/op	     568 B/op	      24 allocs/op
+BenchmarkMatchRule/Rules29/HitMiddle-12      	  743103	      1699 ns/op	     512 B/op	      16 allocs/op
+BenchmarkMatchRule/Rules29/HitMiddle-12      	  726882	      1641 ns/op	     512 B/op	      16 allocs/op
+BenchmarkMatchRule/Rules29/HitMiddle-12      	  740335	      1624 ns/op	     512 B/op	      16 allocs/op
+BenchmarkMatchRule/Rules29/HitRuleSetIP-12   	 1247055	       960.6 ns/op	     272 B/op	       6 allocs/op
+BenchmarkMatchRule/Rules29/HitRuleSetIP-12   	 1232757	       991.3 ns/op	     272 B/op	       6 allocs/op
+BenchmarkMatchRule/Rules29/HitRuleSetIP-12   	 1000000	      1006 ns/op	     272 B/op	       6 allocs/op
+BenchmarkMatchRule/Rules29/HitLast-12        	  404583	      2949 ns/op	     600 B/op	      26 allocs/op
+BenchmarkMatchRule/Rules29/HitLast-12        	  412602	      2927 ns/op	     600 B/op	      26 allocs/op
+BenchmarkMatchRule/Rules29/HitLast-12        	  397993	      2965 ns/op	     600 B/op	      26 allocs/op
+BenchmarkMatchRule/Rules29/HitIP-12          	  891072	      1432 ns/op	     272 B/op	       4 allocs/op
+BenchmarkMatchRule/Rules29/HitIP-12          	  875810	      1329 ns/op	     272 B/op	       4 allocs/op
+BenchmarkMatchRule/Rules29/HitIP-12          	  889686	      1362 ns/op	     272 B/op	       4 allocs/op
+BenchmarkMatchRule/Rules29/HitKeyword-12     	  412960	      3062 ns/op	     792 B/op	      26 allocs/op
+BenchmarkMatchRule/Rules29/HitKeyword-12     	  410023	      3461 ns/op	     792 B/op	      26 allocs/op
+BenchmarkMatchRule/Rules29/HitKeyword-12     	  357140	      3317 ns/op	     792 B/op	      26 allocs/op
+BenchmarkMatchRule/Rules29/Miss-12           	  425059	      2790 ns/op	     656 B/op	      24 allocs/op
+BenchmarkMatchRule/Rules29/Miss-12           	  421015	      2805 ns/op	     656 B/op	      24 allocs/op
+BenchmarkMatchRule/Rules29/Miss-12           	  419361	      2843 ns/op	     656 B/op	      24 allocs/op
+BenchmarkMatchRule/Rules29/MissIP-12         	  844086	      1421 ns/op	     128 B/op	       2 allocs/op
+BenchmarkMatchRule/Rules29/MissIP-12         	  836830	      1415 ns/op	     128 B/op	       2 allocs/op
+BenchmarkMatchRule/Rules29/MissIP-12         	  867344	      1498 ns/op	     128 B/op	       2 allocs/op
+BenchmarkMatchRule/Rules29WithProcess/HitAdsSet-12         	 1760658	       678.3 ns/op	     296 B/op	       7 allocs/op
+BenchmarkMatchRule/Rules29WithProcess/HitAdsSet-12         	 1776540	       705.4 ns/op	     296 B/op	       7 allocs/op
+BenchmarkMatchRule/Rules29WithProcess/HitAdsSet-12         	 1740316	       716.1 ns/op	     296 B/op	       7 allocs/op
+BenchmarkMatchRule/Rules29WithProcess/HitFirstSet-12       	 1421170	       841.4 ns/op	     320 B/op	       8 allocs/op
+BenchmarkMatchRule/Rules29WithProcess/HitFirstSet-12       	 1400875	       859.5 ns/op	     320 B/op	       8 allocs/op
+BenchmarkMatchRule/Rules29WithProcess/HitFirstSet-12       	 1359830	       870.0 ns/op	     320 B/op	       8 allocs/op
+BenchmarkMatchRule/Rules29WithProcess/HitFirst-12          	  473602	      2617 ns/op	     568 B/op	      24 allocs/op
+BenchmarkMatchRule/Rules29WithProcess/HitFirst-12          	  475804	      2535 ns/op	     568 B/op	      24 allocs/op
+BenchmarkMatchRule/Rules29WithProcess/HitFirst-12          	  463294	      2538 ns/op	     568 B/op	      24 allocs/op
+BenchmarkMatchRule/Rules29WithProcess/HitMiddle-12         	  723985	      1657 ns/op	     512 B/op	      16 allocs/op
+BenchmarkMatchRule/Rules29WithProcess/HitMiddle-12         	  744442	      1638 ns/op	     512 B/op	      16 allocs/op
+BenchmarkMatchRule/Rules29WithProcess/HitMiddle-12         	  739002	      1753 ns/op	     512 B/op	      16 allocs/op
+BenchmarkMatchRule/Rules29WithProcess/HitRuleSetIP-12      	 1000000	      1354 ns/op	     272 B/op	       6 allocs/op
+BenchmarkMatchRule/Rules29WithProcess/HitRuleSetIP-12      	 1000000	      1240 ns/op	     272 B/op	       6 allocs/op
+BenchmarkMatchRule/Rules29WithProcess/HitRuleSetIP-12      	 1000000	      1035 ns/op	     272 B/op	       6 allocs/op
+BenchmarkMatchRule/Rules29WithProcess/HitLast-12           	  405414	      2970 ns/op	     600 B/op	      26 allocs/op
+BenchmarkMatchRule/Rules29WithProcess/HitLast-12           	  407527	      2990 ns/op	     600 B/op	      26 allocs/op
+BenchmarkMatchRule/Rules29WithProcess/HitLast-12           	  400150	      3228 ns/op	     600 B/op	      26 allocs/op
+BenchmarkMatchRule/Rules29WithProcess/HitIP-12             	  930588	      1320 ns/op	     272 B/op	       4 allocs/op
+BenchmarkMatchRule/Rules29WithProcess/HitIP-12             	  907975	      1315 ns/op	     272 B/op	       4 allocs/op
+BenchmarkMatchRule/Rules29WithProcess/HitIP-12             	  906519	      1318 ns/op	     272 B/op	       4 allocs/op
+BenchmarkMatchRule/Rules29WithProcess/HitKeyword-12        	  416106	      2877 ns/op	     792 B/op	      26 allocs/op
+BenchmarkMatchRule/Rules29WithProcess/HitKeyword-12        	  415070	      2884 ns/op	     792 B/op	      26 allocs/op
+BenchmarkMatchRule/Rules29WithProcess/HitKeyword-12        	  410997	      2896 ns/op	     792 B/op	      26 allocs/op
+BenchmarkMatchRule/Rules29WithProcess/Miss-12              	  409404	      2764 ns/op	     656 B/op	      24 allocs/op
+BenchmarkMatchRule/Rules29WithProcess/Miss-12              	  431071	      2744 ns/op	     656 B/op	      24 allocs/op
+BenchmarkMatchRule/Rules29WithProcess/Miss-12              	  444631	      2733 ns/op	     656 B/op	      24 allocs/op
+BenchmarkMatchRule/Rules29WithProcess/MissIP-12            	  839810	      1515 ns/op	     128 B/op	       2 allocs/op
+BenchmarkMatchRule/Rules29WithProcess/MissIP-12            	  820090	      1445 ns/op	     128 B/op	       2 allocs/op
+BenchmarkMatchRule/Rules29WithProcess/MissIP-12            	  818704	      1465 ns/op	     128 B/op	       2 allocs/op
+BenchmarkMatchRule/Rules29ProcessCold-12                   	  333423	      3533 ns/op	    1712 B/op	      29 allocs/op
+BenchmarkMatchRule/Rules29ProcessCold-12                   	  344298	      3499 ns/op	    1712 B/op	      29 allocs/op
+BenchmarkMatchRule/Rules29ProcessCold-12                   	  341508	      3686 ns/op	    1712 B/op	      29 allocs/op
+BenchmarkRouteConnectionSniffThenRoute-12                  	    6842	    173345 ns/op	   22329 B/op	     102 allocs/op
+BenchmarkRouteConnectionSniffThenRoute-12                  	    6918	    172751 ns/op	   22324 B/op	     102 allocs/op
+BenchmarkRouteConnectionSniffThenRoute-12                  	    6783	    173635 ns/op	   22327 B/op	     102 allocs/op
+PASS
+ok  	github.com/sagernet/sing-box/route	115.441s
+exit: 0
