@@ -23,7 +23,7 @@ func SSH(_ context.Context, metadata *adapter.InboundContext, reader io.Reader) 
 	}
 	fistLine, _, err := bReader.ReadLine()
 	if err != nil {
-		return err
+		return E.Cause1(ErrNeedMoreData, err)
 	}
 	metadata.Protocol = C.ProtocolSSH
 	metadata.Client = string(fistLine)[8:]

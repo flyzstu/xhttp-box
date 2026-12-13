@@ -1,6 +1,7 @@
 package sniff
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -14,6 +15,19 @@ import (
 )
 
 func TLSClientHello(ctx context.Context, metadata *adapter.InboundContext, reader io.Reader) error {
+	// Fast path: a complete, canonical ClientHello is parsed directly for its
+	// SNI without a crypto/tls handshake. Truncated input reports
+	// ErrNeedMoreData for the cross-read retry. Everything else falls back to
+	// the complete parser below, which stays the authority on acceptance.
+	var capture bytes.Buffer
+	if sni, outcome := parseClientHelloSNI(reader, &capture); outcome == helloComplete {
+		metadata.Protocol = C.ProtocolTLS
+		metadata.Domain = M.ParseSocksaddrHostPort(sni, 0).Fqdn
+		return nil
+	} else if outcome == helloNeedMore {
+		return E.Cause1(ErrNeedMoreData, io.ErrUnexpectedEOF)
+	}
+	reader = io.MultiReader(bytes.NewReader(capture.Bytes()), reader)
 	var clientHello *tls.ClientHelloInfo
 	err := tls.Server(bufio.NewReadOnlyConn(reader), &tls.Config{
 		GetConfigForClient: func(argHello *tls.ClientHelloInfo) (*tls.Config, error) {

@@ -301,6 +301,16 @@ func BenchmarkPeekStream(b *testing.B) {
 	b.Run("DNS-Fragmented-1B", func(b *testing.B) {
 		runPeekStream(b, newBenchConn(splitChunks(dnsQuery, 1)...), &adapter.InboundContext{}, sniffers, false)
 	})
+	b.Run("TLS-NoSNI", func(b *testing.B) {
+		runPeekStream(b, newBenchConn(buildTestClientHello("", helloOpts{})), &adapter.InboundContext{}, sniffers, false)
+	})
+	b.Run("TLS-ECHFallback", func(b *testing.B) {
+		// the light parser defers ECH to the full crypto/tls parser
+		runPeekStream(b, newBenchConn(buildTestClientHello("ech.example", helloOpts{ech: true})), &adapter.InboundContext{}, sniffers, false)
+	})
+	b.Run("HTTP-BadMethod", func(b *testing.B) {
+		runPeekStream(b, newBenchConn([]byte("BAD@METHOD / HTTP/1.1\r\nHost: x\r\n\r\n")), &adapter.InboundContext{}, sniffers, true)
+	})
 }
 
 func BenchmarkPeekPacket(b *testing.B) {

@@ -53,6 +53,7 @@ func PeekStream(ctx context.Context, metadata *adapter.InboundContext, conn net.
 	lastReader := bytes.NewReader(nil)
 	readers[len(buffers)] = lastReader
 	byteReaders[len(buffers)] = lastReader
+	var head [gateHeadLen]byte
 	for i := 0; ; i++ {
 		err := conn.SetReadDeadline(deadline)
 		if err != nil {
@@ -68,7 +69,14 @@ func PeekStream(ctx context.Context, metadata *adapter.InboundContext, conn net.
 		}
 		lastReader.Reset(buffer.Bytes())
 		sniffError = nil
+		streamPrefix := streamHead(head[:], buffers, buffer.Bytes())
 		for _, sniffer := range sniffers {
+			// provable non-match from the stream prefix: skip the parse and
+			// contribute exactly what the real sniffer would have contributed
+			if skip, skipErr := snifferSkip(sniffer, streamPrefix); skip {
+				sniffError = E.Errors(sniffError, skipErr)
+				continue
+			}
 			// rewind every reader so each sniffer sees the full stream,
 			// including bytes a previous sniffer already consumed
 			for _, byteReader := range byteReaders {
