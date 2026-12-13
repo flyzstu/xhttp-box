@@ -184,8 +184,8 @@ func httpPrefixState(prefix []byte) httpState {
 	for len(prefix) > 0 {
 		var line []byte
 		terminated := false
-		if i := bytes.IndexByte(prefix, '\n'); i >= 0 {
-			line, prefix, terminated = prefix[:i], prefix[i+1:], true
+		if before, after, ok := bytes.Cut(prefix, []byte{'\n'}); ok {
+			line, prefix, terminated = before, after, true
 			if n := len(line); n > 0 && line[n-1] == '\r' {
 				line = line[:n-1]
 			}

@@ -1,0 +1,55 @@
+=== RUN   TestSocketTCPRegression
+=== RUN   TestSocketTCPRegression/HTTP
+    socket_regression_test.go:318: SOCKET_METRIC {"case":"HTTP","samples":8,"identified":8,"route_consistent":8,"sniff_ns":[523559,31474,62294,17230,17817,17999,25360,28889],"route_ns":[88038,13243,10903,15867,9640,13549,9654,24414],"connections_per_second":1776.0072958379712}
+=== RUN   TestSocketTCPRegression/HTTP-Fragmented-16B
+    socket_regression_test.go:318: SOCKET_METRIC {"case":"HTTP-Fragmented-16B","samples":8,"identified":8,"route_consistent":8,"sniff_ns":[157853,45023,45539,46472,78241,57579,75611,55926],"route_ns":[14891,8483,7553,5595,10447,6113,9727,6689],"connections_per_second":2548.6521771542643}
+=== RUN   TestSocketTCPRegression/HTTP-Fragmented-1B
+    socket_regression_test.go:318: SOCKET_METRIC {"case":"HTTP-Fragmented-1B","samples":8,"identified":8,"route_consistent":8,"sniff_ns":[902315,518645,673560,857113,606388,1213382,1352514,469048],"route_ns":[16415,9172,7746,26979,34496,16111,13804,7886],"connections_per_second":771.8878446961656}
+=== RUN   TestSocketTCPRegression/TLS
+    socket_regression_test.go:318: SOCKET_METRIC {"case":"TLS","samples":8,"identified":8,"route_consistent":8,"sniff_ns":[3857853,589486,482262,1628963,690766,615816,606801,562106],"route_ns":[20060,13919,12672,88398,20698,19392,36507,11357],"connections_per_second":206.1849027548236}
+=== RUN   TestSocketTCPRegression/TLS-Fragmented-64B
+    socket_regression_test.go:318: SOCKET_METRIC {"case":"TLS-Fragmented-64B","samples":8,"identified":8,"route_consistent":8,"sniff_ns":[1224413,776060,528653,692008,513622,974326,1399867,1025224],"route_ns":[23128,10738,11905,12238,7987,17797,25750,66493],"connections_per_second":228.8539324042722}
+=== RUN   TestSocketTCPRegression/TLS-Fragmented-1B
+    socket_regression_test.go:318: SOCKET_METRIC {"case":"TLS-Fragmented-1B","samples":8,"identified":8,"route_consistent":8,"sniff_ns":[17278431,13334380,19962597,17464801,17034026,16120158,20243714,18686240],"route_ns":[45626,22556,30190,27350,31504,17212,67909,18114],"connections_per_second":47.081911668036504}
+=== RUN   TestSocketTCPRegression/TLS-NoSNI
+    socket_regression_test.go:318: SOCKET_METRIC {"case":"TLS-NoSNI","samples":8,"identified":8,"route_consistent":8,"sniff_ns":[616321,681740,571039,568754,531796,611767,495286,570807],"route_ns":[7692,7791,8217,22706,9055,8204,4911,5409],"connections_per_second":257.72014382201485}
+=== RUN   TestSocketTCPRegression/DNS
+    socket_regression_test.go:318: SOCKET_METRIC {"case":"DNS","samples":8,"identified":8,"route_consistent":8,"sniff_ns":[37209,29281,10182,6248,32528,13791,17845,20007],"route_ns":[6155,4105,3167,2888,5568,6712,4886,4990],"connections_per_second":2324.0018847655283}
+=== RUN   TestSocketTCPRegression/DNS-Fragmented-1B
+    socket_regression_test.go:318: SOCKET_METRIC {"case":"DNS-Fragmented-1B","samples":8,"identified":8,"route_consistent":8,"sniff_ns":[248941,405663,201149,178671,182131,322176,181650,190086],"route_ns":[9782,5121,3584,3622,3631,5531,3892,3526],"connections_per_second":1578.0633414899482}
+=== RUN   TestSocketTCPRegression/SSH
+    socket_regression_test.go:318: SOCKET_METRIC {"case":"SSH","samples":8,"identified":8,"route_consistent":8,"sniff_ns":[21073,10669,10216,7498,9524,12993,11995,18140],"route_ns":[8293,4766,3758,4115,3438,4286,5217,4967],"connections_per_second":3656.811863429047}
+=== RUN   TestSocketTCPRegression/Unknown
+    socket_regression_test.go:318: SOCKET_METRIC {"case":"Unknown","samples":8,"identified":8,"route_consistent":8,"sniff_ns":[19305,17220,34117,38085,26494,19949,8915,9961],"route_ns":[8520,4748,7196,5038,3336,3732,3637,5084],"connections_per_second":3244.9121805079744}
+--- PASS: TestSocketTCPRegression (0.36s)
+    --- PASS: TestSocketTCPRegression/HTTP (0.01s)
+    --- PASS: TestSocketTCPRegression/HTTP-Fragmented-16B (0.01s)
+    --- PASS: TestSocketTCPRegression/HTTP-Fragmented-1B (0.01s)
+    --- PASS: TestSocketTCPRegression/TLS (0.04s)
+    --- PASS: TestSocketTCPRegression/TLS-Fragmented-64B (0.04s)
+    --- PASS: TestSocketTCPRegression/TLS-Fragmented-1B (0.17s)
+    --- PASS: TestSocketTCPRegression/TLS-NoSNI (0.04s)
+    --- PASS: TestSocketTCPRegression/DNS (0.01s)
+    --- PASS: TestSocketTCPRegression/DNS-Fragmented-1B (0.01s)
+    --- PASS: TestSocketTCPRegression/SSH (0.01s)
+    --- PASS: TestSocketTCPRegression/Unknown (0.01s)
+=== RUN   TestSocketUDPRegression
+=== RUN   TestSocketUDPRegression/DNS
+    socket_regression_test.go:473: SOCKET_METRIC {"case":"UDP-DNS","samples":8,"identified":8,"route_consistent":8,"sniff_ns":[62221,67038,91291,50387,21898,22070,370813,27010],"route_ns":[15685,29060,12202,5654,4211,4507,7386,5134],"connections_per_second":2597.917963596025}
+=== RUN   TestSocketUDPRegression/QUIC
+    socket_regression_test.go:539: SOCKET_METRIC {"case":"QUIC","samples":8,"identified":8,"route_consistent":8,"sniff_ns":[891936,582042,1018187,723000,791500,965045,959871,539355],"route_ns":[18895,10977,11211,11762,19787,20773,14365,12066],"connections_per_second":221.39521270489712}
+--- PASS: TestSocketUDPRegression (0.05s)
+    --- PASS: TestSocketUDPRegression/DNS (0.01s)
+    --- PASS: TestSocketUDPRegression/QUIC (0.04s)
+PASS
+ok  	github.com/sagernet/sing-box/route	0.413s
+=== RUN   TestSocketDNSDedup
+=== RUN   TestSocketDNSDedup/ColdSuccess
+    socket_regression_test.go:132: DNS_SOCKET_METRIC case=ColdSuccess clients=25 upstream=1 peak=1
+=== RUN   TestSocketDNSDedup/RetryAfterFailure
+    socket_regression_test.go:132: DNS_SOCKET_METRIC case=RetryAfterFailure clients=25 upstream=2 peak=1
+--- PASS: TestSocketDNSDedup (0.01s)
+    --- PASS: TestSocketDNSDedup/ColdSuccess (0.01s)
+    --- PASS: TestSocketDNSDedup/RetryAfterFailure (0.01s)
+PASS
+ok  	github.com/sagernet/sing-box/dns	0.017s

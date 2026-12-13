@@ -126,7 +126,7 @@ func gateSeedPayloads() [][]byte {
 		buildSSHBanner(),
 		buildUnknownPayload(),
 		[]byte("BAD@METHOD / HTTP/1.1\r\nHost: x\r\n\r\n"),
-		[]byte{0x16, 0x03, 0x01, 0x00, 0x05, 0x01, 0x00, 0x00, 0x01},
+		{0x16, 0x03, 0x01, 0x00, 0x05, 0x01, 0x00, 0x00, 0x01},
 		{},
 		{0x47},
 	}
@@ -164,10 +164,10 @@ func (c *countingConn) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-func (c *countingConn) Write(p []byte) (int, error) { return len(p), nil }
-func (c *countingConn) Close() error                { return nil }
-func (c *countingConn) LocalAddr() net.Addr         { return benchAddr{} }
-func (c *countingConn) RemoteAddr() net.Addr        { return benchAddr{} }
+func (c *countingConn) Write(p []byte) (int, error)      { return len(p), nil }
+func (c *countingConn) Close() error                     { return nil }
+func (c *countingConn) LocalAddr() net.Addr              { return benchAddr{} }
+func (c *countingConn) RemoteAddr() net.Addr             { return benchAddr{} }
 func (c *countingConn) SetDeadline(time.Time) error      { return nil }
 func (c *countingConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *countingConn) SetWriteDeadline(time.Time) error { return nil }

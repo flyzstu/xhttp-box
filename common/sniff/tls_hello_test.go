@@ -13,10 +13,10 @@ import (
 )
 
 type helloOpts struct {
-	noSNI       bool
-	grease      bool
-	ech         bool
-	noExt       bool
+	noSNI        bool
+	grease       bool
+	ech          bool
+	noExt        bool
 	sessionIDLen int
 }
 

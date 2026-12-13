@@ -52,10 +52,10 @@ func (c *benchConn) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-func (c *benchConn) Write(p []byte) (int, error) { return len(p), nil }
-func (c *benchConn) Close() error                { return nil }
-func (c *benchConn) LocalAddr() net.Addr         { return benchAddr{} }
-func (c *benchConn) RemoteAddr() net.Addr        { return benchAddr{} }
+func (c *benchConn) Write(p []byte) (int, error)      { return len(p), nil }
+func (c *benchConn) Close() error                     { return nil }
+func (c *benchConn) LocalAddr() net.Addr              { return benchAddr{} }
+func (c *benchConn) RemoteAddr() net.Addr             { return benchAddr{} }
 func (c *benchConn) SetDeadline(time.Time) error      { return nil }
 func (c *benchConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *benchConn) SetWriteDeadline(time.Time) error { return nil }
@@ -136,10 +136,7 @@ func buildUnknownPayload() []byte {
 func splitChunks(payload []byte, size int) [][]byte {
 	var chunks [][]byte
 	for len(payload) > 0 {
-		n := size
-		if n > len(payload) {
-			n = len(payload)
-		}
+		n := min(size, len(payload))
 		chunks = append(chunks, payload[:n])
 		payload = payload[n:]
 	}
