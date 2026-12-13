@@ -103,6 +103,7 @@ func TestXMuxRotationAndClose(t *testing.T) {
 	require.Nil(t, m.acquireRequest())
 	require.False(t, m.consumePacketRequest(last))
 }
+
 // acquireRequest (packet-up) must return a client even when xmux is
 // unconfigured (maxConcurrency == 0) and another client holds a logical
 // connection: the eligible subset must ignore concurrency for packet requests.
