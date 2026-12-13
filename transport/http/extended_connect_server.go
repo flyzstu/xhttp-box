@@ -1,11 +1,13 @@
 package http
 
-// extendedConnectAvailable reports whether the runtime can support
-// extended CONNECT (RFC 8441) end to end. The client side is always
-// available: the stdlib bundled HTTP/2 implementation sends the
-// ":protocol" pseudo header when the CONNECT request carries it, and
-// transport/http bypasses ClientConn header validation for it (see
-// roundTripExtendedConnect). The server side is gated by the stdlib
-// http2disableExtendedConnectProtocol default, which only the badlinkname
-// build re-enables (see extended_connect_badlinkname.go).
-const extendedConnectAvailable = extendedConnectServerAvailable
+// extendedConnectServerAvailable reports whether this build can make the
+// stdlib HTTP/2 server advertise SETTINGS_ENABLE_CONNECT_PROTOCOL (RFC 8441).
+// The stdlib default (golang/go#71128) keeps it off unless
+// GODEBUG=http2xconnect=1 is set at process start; only the badlinkname build
+// clears the gate (see extended_connect_badlinkname_go126.go).
+//
+// It says nothing about the client: the stdlib bundled client always sends
+// the ":protocol" pseudo header (see roundTripExtendedConnect), and whether a
+// peer accepts it is the peer's first SETTINGS frame, read by RoundTrip and
+// classified by classifyConnectError. openTunnel must not consult this
+// constant to decide whether it may attempt extended CONNECT.

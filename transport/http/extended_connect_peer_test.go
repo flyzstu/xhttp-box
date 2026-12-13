@@ -115,17 +115,19 @@ func TestExtendedConnectPeerWithoutSupport(t *testing.T) {
 // upgrade otherwise. Both cases run against a peer without the setting, which
 // is what any server built without the badlinkname gate is.
 func TestExtendedConnectFallback(t *testing.T) {
-	if extendedConnectServerAvailable {
-		t.Skip("peer advertises extended CONNECT in this build; the fallback path is covered by TestMASQUEVersionFallback")
-	}
 	t.Run("forbidden", func(t *testing.T) {
 		testServer, tlsConfig := newExtendedConnectServer(t, nil)
 		client := newExtendedConnectClient(t, testServer.URL, tlsConfig, true)
 		_, err := client.OpenTunnel(context.Background(), "connect-udp", "/.well-known/masque/udp/127.0.0.1/1/")
-		// Without the badlinkname gate the client refuses before dialing (the
-		// error names the build); with it, the peer's missing SETTINGS is the
-		// answer. Either way the tunnel must not be silently downgraded.
+		// The client always attempts extended CONNECT now. A plain build has
+		// no tunnel in the server, so the answer is the server's 404; the
+		// badlinkname build announces the capability, so the same peer ends
+		// the connection instead. Either way the tunnel must not be silently
+		// downgraded to HTTP/1.
 		require.Error(t, err)
+		if !extendedConnectServerAvailable {
+			require.ErrorIs(t, classifyConnectError(err), errExtendedConnectUnsupported)
+		}
 	})
 	t.Run("http1-upgrade", func(t *testing.T) {
 		upgraded := make(chan struct{})
