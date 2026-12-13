@@ -214,9 +214,9 @@ func (d *Service) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		}
 		scope.Add(d.listener.Close)
 		if len(d.tlsConfig.NextProtos()) == 0 {
-			d.tlsConfig.SetNextProtos([]string{http2.NextProtoTLS, "http/1.1"})
-		} else if !common.Contains(d.tlsConfig.NextProtos(), http2.NextProtoTLS) {
-			d.tlsConfig.SetNextProtos(append([]string{http2.NextProtoTLS}, d.tlsConfig.NextProtos()...))
+			d.tlsConfig.SetNextProtos([]string{"h2", "http/1.1"})
+		} else if !common.Contains(d.tlsConfig.NextProtos(), "h2") {
+			d.tlsConfig.SetNextProtos(append([]string{"h2"}, d.tlsConfig.NextProtos()...))
 		}
 		tcpListener = aTLS.NewListener(tcpListener, d.tlsConfig)
 		httpServer := &http.Server{

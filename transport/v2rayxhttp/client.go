@@ -100,7 +100,7 @@ func newClientTarget(dialer N.Dialer, serverAddr M.Socksaddr, config *config, tl
 	} else {
 		scheme = "https"
 		if len(tlsConfig.NextProtos()) == 0 {
-			tlsConfig.SetNextProtos([]string{http2.NextProtoTLS})
+			tlsConfig.SetNextProtos([]string{"h2"})
 		}
 		tlsDialer := tls.NewDialer(dialer, tlsConfig)
 		if nextProtos := tlsConfig.NextProtos(); len(nextProtos) == 1 && nextProtos[0] == "http/1.1" {

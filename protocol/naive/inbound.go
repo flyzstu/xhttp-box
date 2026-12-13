@@ -115,9 +115,9 @@ func (n *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		listener := net.Listener(tcpListener)
 		if n.tlsConfig != nil {
 			if len(n.tlsConfig.NextProtos()) == 0 {
-				n.tlsConfig.SetNextProtos([]string{http2.NextProtoTLS, "http/1.1"})
-			} else if !common.Contains(n.tlsConfig.NextProtos(), http2.NextProtoTLS) {
-				n.tlsConfig.SetNextProtos(append([]string{http2.NextProtoTLS}, n.tlsConfig.NextProtos()...))
+				n.tlsConfig.SetNextProtos([]string{"h2", "http/1.1"})
+			} else if !common.Contains(n.tlsConfig.NextProtos(), "h2") {
+				n.tlsConfig.SetNextProtos(append([]string{"h2"}, n.tlsConfig.NextProtos()...))
 			}
 			listener = aTLS.NewListener(tcpListener, n.tlsConfig)
 		}

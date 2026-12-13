@@ -281,7 +281,7 @@ func (s *Server) Serve(listener net.Listener) error {
 	}
 	if s.tlsConfig != nil {
 		if len(s.tlsConfig.NextProtos()) == 0 {
-			s.tlsConfig.SetNextProtos([]string{http2.NextProtoTLS, "http/1.1"})
+			s.tlsConfig.SetNextProtos([]string{"h2", "http/1.1"})
 		}
 		listener = aTLS.NewListener(listener, s.tlsConfig)
 	}

@@ -21,7 +21,6 @@ import (
 	"github.com/sagernet/sing/service"
 
 	"github.com/go-chi/chi/v5"
-	"golang.org/x/net/http2"
 )
 
 func RegisterService(registry *boxService.Registry) {
@@ -123,7 +122,7 @@ func (s *Service) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	}
 	scope.Add(s.listener.Close)
 	if s.tlsConfig != nil {
-		if !common.Contains(s.tlsConfig.NextProtos(), http2.NextProtoTLS) {
+		if !common.Contains(s.tlsConfig.NextProtos(), "h2") {
 			s.tlsConfig.SetNextProtos(append([]string{"h2"}, s.tlsConfig.NextProtos()...))
 		}
 		tcpListener = aTLS.NewListener(tcpListener, s.tlsConfig)

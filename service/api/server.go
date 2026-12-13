@@ -95,8 +95,8 @@ func (s *Service) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			return E.Cause(err, "create TLS config")
 		}
 		scope.Add(s.tlsConfig.Close)
-		if !common.Contains(s.tlsConfig.NextProtos(), http2.NextProtoTLS) {
-			s.tlsConfig.SetNextProtos(append([]string{http2.NextProtoTLS}, s.tlsConfig.NextProtos()...))
+		if !common.Contains(s.tlsConfig.NextProtos(), "h2") {
+			s.tlsConfig.SetNextProtos(append([]string{"h2"}, s.tlsConfig.NextProtos()...))
 		}
 		if !common.Contains(s.tlsConfig.NextProtos(), "http/1.1") {
 			s.tlsConfig.SetNextProtos(append(s.tlsConfig.NextProtos(), "http/1.1"))

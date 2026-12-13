@@ -40,7 +40,7 @@ func NewHTTPSTransportWrapper(dialer N.Dialer, serverAddr M.Socksaddr, fallback 
 			}
 			if tlsConn, isTLSConn := resultConn.(tls.Conn); isTLSConn {
 				state := tlsConn.ConnectionState()
-				if state.NegotiatedProtocol != http2.NextProtoTLS {
+				if state.NegotiatedProtocol != "h2" {
 					tlsConn.Close()
 					fallback.Store(true)
 					return nil, errFallback
