@@ -14,9 +14,8 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 
-	"golang.org/x/net/http2/hpack"
-
 	"github.com/stretchr/testify/require"
+	"golang.org/x/net/http2/hpack"
 )
 
 // extendedConnectPeer is an HTTP/2 peer that parses frames itself, so whether

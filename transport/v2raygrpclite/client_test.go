@@ -203,11 +203,9 @@ func TestTransportCloseConcurrentRedial(t *testing.T) {
 		}
 	}()
 	var waitGroup sync.WaitGroup
-	for index := 0; index < 8; index++ {
-		waitGroup.Add(1)
-		go func() {
-			defer waitGroup.Done()
-			for round := 0; round < 20; round++ {
+	for range 8 {
+		waitGroup.Go(func() {
+			for range 20 {
 				stream, err := client.DialContext(ctx)
 				if err != nil {
 					t.Error(err)
@@ -232,7 +230,7 @@ func TestTransportCloseConcurrentRedial(t *testing.T) {
 				}
 				stream.Close()
 			}
-		}()
+		})
 	}
 	waitGroup.Wait()
 	close(stop)

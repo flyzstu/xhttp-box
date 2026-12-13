@@ -241,7 +241,7 @@ func TestMuxConcurrentDial(t *testing.T) {
 	errs := make([]error, streams)
 	var wait sync.WaitGroup
 	wait.Add(streams)
-	for i := 0; i < streams; i++ {
+	for i := range streams {
 		go func(i int) {
 			defer wait.Done()
 			opened[i], errs[i] = client.DialContext(context.Background())
