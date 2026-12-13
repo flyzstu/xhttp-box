@@ -9,6 +9,7 @@ const (
 	TypeBlock              = "block"
 	TypeDNS                = "dns"
 	TypeSOCKS              = "socks"
+	TypeRepresents3        = "represents3"
 	TypeHTTP               = "http"
 	TypeMixed              = "mixed"
 	TypeShadowsocks        = "shadowsocks"
@@ -71,6 +72,8 @@ func ProxyDisplayName(proxyType string) string {
 		return "DNS"
 	case TypeSOCKS:
 		return "SOCKS"
+	case TypeRepresents3:
+		return "represents3"
 	case TypeHTTP:
 		return "HTTP"
 	case TypeMixed:

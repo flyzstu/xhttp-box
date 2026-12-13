@@ -306,7 +306,8 @@ compatible.
 
 #### sc_min_posts_interval_ms
 
-Inclusive minimum delay, in milliseconds, between `packet-up` requests.
+Minimum interval in milliseconds between the starts of consecutive `packet-up` requests.
+The client waits for the previous response before starting the next request.
 Default: `30`–`30`. It is a client-side pacing control.
 
 #### sc_max_buffered_posts

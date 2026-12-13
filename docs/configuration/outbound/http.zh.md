@@ -95,3 +95,17 @@ TLS 配置, 参阅 [TLS](/zh/configuration/shared/tls/#出站)。
 ### 拨号字段
 
 参阅 [拨号字段](/zh/configuration/shared/dial/)。
+
+### represents3
+
+使用 `represents3` 出站通过 [represents3](https://github.com/yeahwu/represents3) HTTPS 代理建立 TCP 隧道。配置沿用 HTTP 出站字段，默认端口为 443，省略 `tls` 时自动开启 TLS。显式配置 `tls` 时须设置 `enabled: true`。默认优先使用 HTTP/2，可回退到 HTTP/1.1。设置 `version: 1` 可强制使用 HTTP/1.1。不支持 UDP 和 HTTP/3。
+
+```json
+{
+  "type": "represents3",
+  "tag": "represents3-out",
+  "server": "proxy.example.com",
+  "username": "user",
+  "password": "replace-me"
+}
+```

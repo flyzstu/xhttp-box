@@ -21,6 +21,7 @@ import (
 
 func RegisterOutbound(registry *outbound.Registry) {
 	outbound.Register[option.HTTPOutboundOptions](registry, C.TypeHTTP, NewOutbound)
+	outbound.Register[option.HTTPOutboundOptions](registry, C.TypeRepresents3, newRepresents3)
 }
 
 var _ adapter.OutboundWithMultiplex = (*Outbound)(nil)
@@ -32,6 +33,25 @@ type Outbound struct {
 }
 
 func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.HTTPOutboundOptions) (adapter.Outbound, error) {
+	return newHTTPOutbound(ctx, logger, tag, options, C.TypeHTTP, []string{N.NetworkTCP, N.NetworkUDP})
+}
+
+func newRepresents3(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag string, options option.HTTPOutboundOptions) (adapter.Outbound, error) {
+	if options.Version < 0 || options.Version > 2 {
+		return nil, E.New("represents3 supports only HTTP/1.1 and HTTP/2")
+	}
+	if options.TLS == nil {
+		options.TLS = &option.OutboundTLSOptions{Enabled: true}
+	} else if !options.TLS.Enabled {
+		return nil, C.ErrTLSRequired
+	}
+	if options.ServerPort == 0 {
+		options.ServerPort = 443
+	}
+	return newHTTPOutbound(ctx, logger, tag, options, C.TypeRepresents3, []string{N.NetworkTCP})
+}
+
+func newHTTPOutbound(ctx context.Context, logger log.ContextLogger, tag string, options option.HTTPOutboundOptions, outboundType string, networks []string) (adapter.Outbound, error) {
 	outboundDialer, err := dialer.New(ctx, options.DialerOptions, options.ServerIsDomain())
 	if err != nil {
 		return nil, err
@@ -51,7 +71,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		return nil, err
 	}
 	return &Outbound{
-		Adapter: outbound.NewAdapterWithDialerOptions(C.TypeHTTP, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.DialerOptions),
+		Adapter: outbound.NewAdapterWithDialerOptions(outboundType, tag, networks, options.DialerOptions),
 		logger:  logger,
 		client:  client,
 	}, nil
@@ -83,7 +103,7 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 		return h.client.DialContext(ctx, network, destination)
 	case N.NetworkUDP:
 		h.logger.InfoContext(ctx, "outbound packet connection to ", destination)
-		packetConn, err := h.client.ListenPacket(ctx, destination)
+		packetConn, err := h.listenPacket(ctx, destination)
 		if err != nil {
 			return nil, err
 		}
@@ -98,5 +118,12 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 	metadata.Outbound = h.Tag()
 	metadata.Destination = destination
 	h.logger.InfoContext(ctx, "outbound packet connection to ", destination)
+	return h.listenPacket(ctx, destination)
+}
+
+func (h *Outbound) listenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	if h.Type() == C.TypeRepresents3 {
+		return nil, E.Extend(N.ErrUnknownNetwork, N.NetworkUDP)
+	}
 	return h.client.ListenPacket(ctx, destination)
 }

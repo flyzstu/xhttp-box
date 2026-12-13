@@ -95,3 +95,17 @@ See [QUIC Fields](/configuration/shared/quic/) for details.
 ### Dial Fields
 
 See [Dial Fields](/configuration/shared/dial/) for details.
+
+### represents3
+
+Use `represents3` for TCP tunnels through a [represents3](https://github.com/yeahwu/represents3) HTTPS proxy. It uses the HTTP outbound fields. Omitting `tls` enables TLS and the default port is 443. If you specify `tls`, set `enabled` to true. The default prefers HTTP/2 with HTTP/1.1 fallback. Set `version` to 1 to force HTTP/1.1. UDP and HTTP/3 are unsupported.
+
+```json
+{
+  "type": "represents3",
+  "tag": "represents3-out",
+  "server": "proxy.example.com",
+  "username": "user",
+  "password": "replace-me"
+}
+```
