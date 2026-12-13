@@ -82,7 +82,11 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 		},
 		host: host,
 	}
+	// The scheme decides whether the transport applies TLS. Plaintext is
+	// HTTP/2 only: the server peeks the client preface before falling back to
+	// HTTP/1, so no upgrade dance is needed.
 	if tlsConfig == nil {
+		client.url.Scheme = "http"
 		client.transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return dialer.DialContext(adapter.ContextForMultiplexSession(ctx), network, M.ParseSocksaddr(addr))
 		}
