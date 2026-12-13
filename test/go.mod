@@ -216,4 +216,4 @@ require (
 	zombiezen.com/go/capnproto2 v2.18.2+incompatible // indirect
 )
 
-replace github.com/anytls/sing-anytls => github.com/flyzstu/sing-anytls v0.0.13-xhttp.1
+replace github.com/anytls/sing-anytls => github.com/flyzstu/sing-anytls v0.0.13-xhttp.2

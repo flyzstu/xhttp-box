@@ -81,8 +81,8 @@ github.com/envoyproxy/go-control-plane v0.9.4/go.mod h1:6rpuAdCZL397s3pYoYcLgu1m
 github.com/envoyproxy/protoc-gen-validate v0.1.0/go.mod h1:iSmxcyjqTsJpI2R4NaDN7+kN2VEUnK/pcBlmesArF7c=
 github.com/florianl/go-nfqueue/v2 v2.1.0 h1:Fywt30TY/evxyDySpXjxQ1jsRW7nQbLpOhELqpr4068=
 github.com/florianl/go-nfqueue/v2 v2.1.0/go.mod h1:8PKUM5rYoVFO5IZV1bifx4/b0jHAglKkHXr9PRwzi4Y=
-github.com/flyzstu/sing-anytls v0.0.13-xhttp.1 h1:0G3UxlZjqEMEBi3GYmV6LMSgFUgrRHXglhi6GyajJLc=
-github.com/flyzstu/sing-anytls v0.0.13-xhttp.1/go.mod h1:7rjN6IukwysmdusYsrV51Fgu1uW6vsrdd6ctjnEAln8=
+github.com/flyzstu/sing-anytls v0.0.13-xhttp.2 h1:e2KFwb0DoZ0qESS6bcYFvd99b1m8MxvvuupFnsY5lZ4=
+github.com/flyzstu/sing-anytls v0.0.13-xhttp.2/go.mod h1:7rjN6IukwysmdusYsrV51Fgu1uW6vsrdd6ctjnEAln8=
 github.com/flyzstu/utls v1.8.7-chrome152.3 h1:6UrwMqlp3q0a6a/xuVzh6CA/Z60WSEaZ5aVFzvlJ6Q0=
 github.com/flyzstu/utls v1.8.7-chrome152.3/go.mod h1:kncGGVhFaoGn5M3pFe3SXhZCzsbCJayNOH4UEqTKTko=
 github.com/fsnotify/fsnotify v1.9.0 h1:2Ml+OJNzbYCTzsxtv8vKSFD9PbJjmhYF14k/jKC7S9k=
