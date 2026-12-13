@@ -15,12 +15,9 @@ import (
 	"github.com/sagernet/sing-box/common/tls"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing-box/transport/v2rayhttp"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
-
-	"golang.org/x/net/http2"
 )
 
 var _ adapter.V2RayMultiplexClientTransport = (*Client)(nil)
@@ -34,11 +31,31 @@ var defaultClientHeader = http.Header{
 type Client struct {
 	ctx        context.Context
 	serverAddr M.Socksaddr
-	transport  *http2.Transport
+	transport  *http.Transport
 	options    option.V2RayGRPCOptions
 	url        *url.URL
 	host       string
 	closeIdle  atomic.Bool
+}
+
+// newMultiplexTransport builds a stdlib HTTP/2-prior-knowledge transport.
+// UnencryptedHTTP2-only Protocols (HTTP/2 prior knowledge) is used even over
+// TLS: the custom DialTLSContext returns a sing tls.Conn wrapper, which is not
+// a *crypto/tls.Conn, so the stdlib ALPN upgrade path cannot see the
+// negotiated protocol. The prior-knowledge path hands the raw conn to the
+// bundled HTTP/2 implementation regardless.
+func newMultiplexTransport(idleTimeout, pingTimeout time.Duration, disableCompression bool) *http.Transport {
+	protocols := new(http.Protocols)
+	protocols.SetUnencryptedHTTP2(true)
+	transport := &http.Transport{
+		Protocols:          protocols,
+		DisableCompression: disableCompression,
+		HTTP2: &http.HTTP2Config{
+			SendPingTimeout: idleTimeout,
+			PingTimeout:     pingTimeout,
+		},
+	}
+	return transport
 }
 
 func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, options option.V2RayGRPCOptions, tlsConfig tls.Config) adapter.V2RayClientTransport {
@@ -52,11 +69,11 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 		ctx:        ctx,
 		serverAddr: serverAddr,
 		options:    options,
-		transport: &http2.Transport{
-			ReadIdleTimeout:    time.Duration(options.IdleTimeout),
-			PingTimeout:        time.Duration(options.PingTimeout),
-			DisableCompression: true,
-		},
+		transport: newMultiplexTransport(
+			time.Duration(options.IdleTimeout),
+			time.Duration(options.PingTimeout),
+			true,
+		),
 		url: &url.URL{
 			Scheme:  "https",
 			Host:    serverAddr.String(),
@@ -66,7 +83,7 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 		host: host,
 	}
 	if tlsConfig == nil {
-		client.transport.DialTLSContext = func(ctx context.Context, network, addr string, cfg *tls.STDConfig) (net.Conn, error) {
+		client.transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return dialer.DialContext(adapter.ContextForMultiplexSession(ctx), network, M.ParseSocksaddr(addr))
 		}
 	} else {
@@ -74,7 +91,7 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 			tlsConfig.SetNextProtos([]string{"h2"})
 		}
 		tlsDialer := tls.NewDialer(dialer, tlsConfig)
-		client.transport.DialTLSContext = func(ctx context.Context, network, addr string, cfg *tls.STDConfig) (net.Conn, error) {
+		client.transport.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return tlsDialer.DialTLSContext(adapter.ContextForMultiplexSession(ctx), M.ParseSocksaddr(addr))
 		}
 	}
@@ -149,6 +166,7 @@ func (c *Client) CloseIdleConnections() {
 }
 
 func (c *Client) Close() error {
-	v2rayhttp.ResetTransport(c.transport)
+	c.transport.CloseIdleConnections()
+	c.transport = c.transport.Clone()
 	return nil
 }

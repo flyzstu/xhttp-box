@@ -28,8 +28,30 @@ import (
 	N "github.com/sagernet/sing/common/network"
 
 	"github.com/stretchr/testify/require"
-	"golang.org/x/net/http2"
 )
+
+// dialHTTP2ClientConn upgrades an already-dialed (possibly plaintext) conn to
+// HTTP/2 with prior knowledge, using the stdlib bundled implementation.
+func dialHTTP2ClientConn(t *testing.T, conn net.Conn) *http.ClientConn {
+	t.Helper()
+	protocols := new(http.Protocols)
+	protocols.SetUnencryptedHTTP2(true)
+	transport := &http.Transport{Protocols: protocols}
+	borrowed := false
+	transport.DialContext = func(context.Context, string, string) (net.Conn, error) {
+		if borrowed {
+			return nil, net.ErrClosed
+		}
+		borrowed = true
+		return conn, nil
+	}
+	clientConn, err := transport.NewClientConn(context.Background(), "http", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		clientConn.Close()
+	})
+	return clientConn
+}
 
 const proxyAuthorization = "Basic c2VrYWk6cGFzc3dvcmQ="
 
@@ -61,20 +83,15 @@ func startTLSHTTPInbound(t *testing.T, certPem string, keyPem string, versions [
 	})
 }
 
-func dialHTTP2Proxy(t *testing.T, port uint16) *http2.ClientConn {
+func dialHTTP2Proxy(t *testing.T, port uint16) *http.ClientConn {
 	tlsConn, err := tls.Dial("tcp", "127.0.0.1:"+strconv.Itoa(int(port)), &tls.Config{
 		ServerName:         "example.org",
 		InsecureSkipVerify: true,
-		NextProtos:         []string{http2.NextProtoTLS},
+		NextProtos:         []string{"h2"},
 	})
 	require.NoError(t, err)
-	require.Equal(t, http2.NextProtoTLS, tlsConn.ConnectionState().NegotiatedProtocol)
-	clientConn, err := (&http2.Transport{}).NewClientConn(tlsConn)
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		clientConn.Close()
-	})
-	return clientConn
+	require.Equal(t, "h2", tlsConn.ConnectionState().NegotiatedProtocol)
+	return dialHTTP2ClientConn(t, tlsConn)
 }
 
 type http2Tunnel struct {
@@ -82,7 +99,7 @@ type http2Tunnel struct {
 	response *http.Response
 }
 
-func openHTTP2Tunnel(t *testing.T, clientConn *http2.ClientConn, host string, authorization string) *http2Tunnel {
+func openHTTP2Tunnel(t *testing.T, clientConn *http.ClientConn, host string, authorization string) *http2Tunnel {
 	pipeReader, pipeWriter := io.Pipe()
 	request := &http.Request{
 		Method: http.MethodConnect,
@@ -163,11 +180,10 @@ func startHTTP2ProxyServer(t *testing.T, certPem string, keyPem string) *http2Pr
 	require.NoError(t, err)
 	listener, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
 		Certificates: []tls.Certificate{certificate},
-		NextProtos:   []string{http2.NextProtoTLS},
+		NextProtos:   []string{"h2"},
 	})
 	require.NoError(t, err)
 	server := &http2ProxyServer{listener: listener}
-	h2Server := &http2.Server{}
 	handler := http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		server.streams.Add(1)
 		if request.Method != http.MethodConnect || request.Header.Get("Proxy-Authorization") != proxyAuthorization {
@@ -201,27 +217,28 @@ func startHTTP2ProxyServer(t *testing.T, certPem string, keyPem string) *http2Pr
 		}
 		conn.Close()
 	})
-	go func() {
-		for {
-			conn, err := listener.Accept()
-			if err != nil {
-				return
-			}
-			server.connections.Add(1)
-			go func() {
-				err = conn.(*tls.Conn).Handshake()
-				if err != nil {
-					conn.Close()
-					return
-				}
-				h2Server.ServeConn(conn, &http2.ServeConnOpts{Handler: handler})
-			}()
-		}
-	}()
+	h2Protocols := new(http.Protocols)
+	h2Protocols.SetHTTP2(true)
+	h2Protocols.SetUnencryptedHTTP2(true)
+	h2Server := &http.Server{Protocols: h2Protocols, Handler: handler}
+	go h2Server.Serve(countingListener{Listener: listener, onAccept: server.connections.Add})
 	t.Cleanup(func() {
 		listener.Close()
 	})
 	return server
+}
+
+type countingListener struct {
+	net.Listener
+	onAccept func(int32) int32
+}
+
+func (l countingListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err == nil && l.onAccept != nil {
+		l.onAccept(1)
+	}
+	return conn, err
 }
 
 func (s *http2ProxyServer) port() uint16 {
@@ -384,8 +401,7 @@ func TestHTTPInboundHTTP2Cleartext(t *testing.T) {
 
 	conn, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(int(serverPort)))
 	require.NoError(t, err)
-	clientConn, err := (&http2.Transport{AllowHTTP: true}).NewClientConn(conn)
-	require.NoError(t, err)
+	clientConn := dialHTTP2ClientConn(t, conn)
 	defer clientConn.Close()
 	tunnel := openHTTP2Tunnel(t, clientConn, origin.host(), proxyAuthorization)
 	require.Equal(t, http.StatusOK, tunnel.response.StatusCode)
@@ -415,7 +431,7 @@ func TestHTTPOutboundHTTP2Deadline(t *testing.T) {
 		Enabled:         true,
 		ServerName:      "example.org",
 		CertificatePath: certPem,
-		ALPN:            []string{http2.NextProtoTLS},
+		ALPN:            []string{"h2"},
 	})
 	require.NoError(t, err)
 	client, err := sHTTP.NewClient(sHTTP.ClientOptions{

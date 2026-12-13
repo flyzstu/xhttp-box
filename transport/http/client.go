@@ -28,8 +28,6 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	aTLS "github.com/sagernet/sing/common/tls"
-
-	"golang.org/x/net/http2"
 )
 
 type tlsDialer interface {
@@ -74,7 +72,7 @@ type Client struct {
 	headers                         http.Header
 	version                         int
 	disableVersionFallback          bool
-	http2Transport                  *http2.Transport
+	http2Transport                  *http.Transport
 	http2Access                     sync.Mutex
 	http2Conns                      []*http2ClientConn
 	http2Unsupported                atomic.Bool
@@ -93,7 +91,7 @@ func NewClientWithTLS(ctx context.Context, logger logger.ContextLogger, outbound
 		if options.Version == 1 {
 			tlsOptions.ALPN = []string{"http/1.1"}
 		} else {
-			tlsOptions.ALPN = []string{http2.NextProtoTLS, "http/1.1"}
+			tlsOptions.ALPN = []string{"h2", "http/1.1"}
 		}
 	}
 	var err error

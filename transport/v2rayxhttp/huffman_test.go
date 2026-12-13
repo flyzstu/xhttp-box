@@ -25,7 +25,7 @@ func TestHuffmanEncodeLength(t *testing.T) {
 		}
 	}
 	// all byte values exhaustively
-	for b := 0; b < 256; b++ {
+	for b := range 256 {
 		s := string([]byte{byte(b)})
 		if want, got := hpack.HuffmanEncodeLength(s), uint64(huffmanEncodeLength(s)); want != got {
 			t.Errorf("huffmanEncodeLength(0x%02x) = %d, want %d", b, got, want)

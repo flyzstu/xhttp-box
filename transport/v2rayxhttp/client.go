@@ -18,8 +18,6 @@ import (
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
-
-	"golang.org/x/net/http2"
 )
 
 var _ adapter.V2RayClientTransport = (*Client)(nil)
@@ -115,17 +113,26 @@ func newClientTarget(dialer N.Dialer, serverAddr M.Socksaddr, config *config, tl
 				}
 			}
 		} else {
-			readIdleTimeout := 30 * time.Second
+			sendPingTimeout := 30 * time.Second
 			if config.xmux.keepAlivePeriod > 0 {
-				readIdleTimeout = config.xmux.keepAlivePeriod
+				sendPingTimeout = config.xmux.keepAlivePeriod
 			}
+			// HTTP/2 prior knowledge: the dialer returns a sing tls.Conn
+			// wrapper (uTLS, reality, or std), which is not a *crypto/tls.Conn,
+			// so the stdlib ALPN upgrade path cannot observe the negotiated
+			// protocol.
+			protocols := new(http.Protocols)
+			protocols.SetUnencryptedHTTP2(true)
 			newTransport = func() http.RoundTripper {
-				return &http2.Transport{
-					DialTLSContext: func(ctx context.Context, network, _ string, _ *tls.STDConfig) (net.Conn, error) {
+				return &http.Transport{
+					DialTLSContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
 						return tlsDialer.DialTLSContext(ctx, serverAddr)
 					},
-					ReadIdleTimeout: readIdleTimeout,
-					PingTimeout:     15 * time.Second,
+					Protocols: protocols,
+					HTTP2: &http.HTTP2Config{
+						SendPingTimeout: sendPingTimeout,
+						PingTimeout:     15 * time.Second,
+					},
 				}
 			}
 		}

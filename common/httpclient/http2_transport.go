@@ -2,7 +2,6 @@ package httpclient
 
 import (
 	"context"
-	stdTLS "crypto/tls"
 	"net"
 	"net/http"
 
@@ -10,12 +9,10 @@ import (
 	"github.com/sagernet/sing-box/option"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
-
-	"golang.org/x/net/http2"
 )
 
 type http2Transport struct {
-	h2Transport *http2.Transport
+	h2Transport *http.Transport
 	h1Transport *http1Transport
 }
 
@@ -25,8 +22,8 @@ func newHTTP2Transport(rawDialer N.Dialer, baseTLSConfig tls.Config, options opt
 	if err != nil {
 		return nil, err
 	}
-	h2Transport.DialTLSContext = func(ctx context.Context, network, addr string, _ *stdTLS.Config) (net.Conn, error) {
-		return dialTLS(ctx, rawDialer, baseTLSConfig, M.ParseSocksaddr(addr), []string{http2.NextProtoTLS}, http2.NextProtoTLS)
+	h2Transport.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return dialTLS(ctx, rawDialer, baseTLSConfig, M.ParseSocksaddr(addr), []string{"h2"}, "h2")
 	}
 	return &http2Transport{
 		h2Transport: h2Transport,

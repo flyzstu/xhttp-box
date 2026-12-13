@@ -2,7 +2,6 @@ package httpclient
 
 import (
 	"context"
-	stdTLS "crypto/tls"
 	"errors"
 	"net"
 	"net/http"
@@ -13,14 +12,12 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
-
-	"golang.org/x/net/http2"
 )
 
 var errHTTP2Fallback = E.New("fallback to HTTP/1.1")
 
 type http2FallbackTransport struct {
-	h2Transport       *http2.Transport
+	h2Transport       *http.Transport
 	h1Transport       *http1Transport
 	fallbackAccess    sync.RWMutex
 	fallbackAuthority map[string]struct{}
@@ -32,8 +29,8 @@ func newHTTP2FallbackTransport(rawDialer N.Dialer, baseTLSConfig tls.Config, opt
 	if err != nil {
 		return nil, err
 	}
-	h2Transport.DialTLSContext = func(ctx context.Context, network, addr string, _ *stdTLS.Config) (net.Conn, error) {
-		return dialTLS(ctx, rawDialer, baseTLSConfig, M.ParseSocksaddr(addr), []string{http2.NextProtoTLS, "http/1.1"}, http2.NextProtoTLS)
+	h2Transport.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return dialTLS(ctx, rawDialer, baseTLSConfig, M.ParseSocksaddr(addr), []string{"h2", "http/1.1"}, "h2")
 	}
 	return &http2FallbackTransport{
 		h2Transport:       h2Transport,

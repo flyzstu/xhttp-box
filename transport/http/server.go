@@ -18,8 +18,6 @@ import (
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
-
-	"golang.org/x/net/http2"
 )
 
 const (
@@ -48,12 +46,14 @@ type ServerOptions struct {
 }
 
 type Server struct {
-	authenticator *auth.Authenticator
-	logger        logger.ContextLogger
-	http1         bool
-	http2Server   *http2.Server
-	udp           bool
-	tunnels       map[string]TunnelHandler
+	authenticator    *auth.Authenticator
+	logger           logger.ContextLogger
+	http1            bool
+	http2Protocols   *http.Protocols
+	http2Config      *http.HTTP2Config
+	http2IdleTimeout time.Duration
+	udp              bool
+	tunnels          map[string]TunnelHandler
 }
 
 func NewServer(options ServerOptions) *Server {
@@ -65,23 +65,31 @@ func NewServer(options ServerOptions) *Server {
 		tunnels:       options.Tunnels,
 	}
 	if options.HTTP2 {
-		server.http2Server = &http2.Server{
-			IdleTimeout:                  idleTimeout,
-			ReadIdleTimeout:              time.Duration(options.HTTP2Options.KeepAlivePeriod),
-			PingTimeout:                  time.Duration(options.HTTP2Options.IdleTimeout),
-			MaxConcurrentStreams:         uint32(max(options.HTTP2Options.MaxConcurrentStreams, 0)),
-			MaxUploadBufferPerConnection: int32(min(options.HTTP2Options.ConnectionReceiveWindow.Value(), math.MaxInt32)),
-			MaxUploadBufferPerStream:     int32(min(options.HTTP2Options.StreamReceiveWindow.Value(), math.MaxInt32)),
+		// UnencryptedHTTP2 without HTTP1: connections dispatched to
+		// serveHTTP2 always carry the HTTP/2 client preface, and
+		// (*http.Server).Serve hands them to the bundled HTTP/2
+		// implementation after peeking it (prior knowledge), regardless of
+		// whether the connection is plaintext or TLS-terminated.
+		protocols := new(http.Protocols)
+		protocols.SetUnencryptedHTTP2(true)
+		server.http2Protocols = protocols
+		server.http2Config = &http.HTTP2Config{
+			MaxConcurrentStreams:          int(max(options.HTTP2Options.MaxConcurrentStreams, 0)),
+			MaxReceiveBufferPerConnection: int(min(options.HTTP2Options.ConnectionReceiveWindow.Value(), math.MaxInt32)),
+			MaxReceiveBufferPerStream:     int(min(options.HTTP2Options.StreamReceiveWindow.Value(), math.MaxInt32)),
+			SendPingTimeout:               time.Duration(options.HTTP2Options.KeepAlivePeriod),
+			PingTimeout:                   time.Duration(options.HTTP2Options.IdleTimeout),
 		}
+		server.http2IdleTimeout = idleTimeout
 		if options.HTTP2Options.IdleTimeout > 0 {
-			server.http2Server.IdleTimeout = time.Duration(options.HTTP2Options.IdleTimeout)
+			server.http2IdleTimeout = time.Duration(options.HTTP2Options.IdleTimeout)
 		}
 	}
 	return server
 }
 
 func (s *Server) ServeConnection(ctx context.Context, conn net.Conn, reader *Reader, handler Handler, source M.Socksaddr, onClose N.CloseHandlerFunc) {
-	if s.http2Server != nil {
+	if s.http2Protocols != nil {
 		conn.SetReadDeadline(time.Now().Add(idleTimeout))
 		isHTTP2, err := reader.isHTTP2Preface()
 		conn.SetReadDeadline(time.Time{})
@@ -116,8 +124,8 @@ func (s *Server) ConfigureTLS(tlsConfig tls.ServerConfig) {
 		return
 	}
 	var nextProtos []string
-	if s.http2Server != nil {
-		nextProtos = append(nextProtos, http2.NextProtoTLS)
+	if s.http2Protocols != nil {
+		nextProtos = append(nextProtos, "h2")
 	}
 	if s.http1 {
 		nextProtos = append(nextProtos, "http/1.1")

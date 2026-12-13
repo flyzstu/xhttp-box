@@ -12,14 +12,12 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
-
-	"golang.org/x/net/http2"
 )
 
 var errFallback = E.New("fallback to HTTP/1.1")
 
 type HTTPSTransportWrapper struct {
-	http2Transport *http2.Transport
+	http2Transport *http.Transport
 	httpTransport  *http.Transport
 	fallback       *atomic.Bool
 	connAccess     sync.Mutex
@@ -32,8 +30,14 @@ func NewHTTPSTransportWrapper(dialer N.Dialer, serverAddr M.Socksaddr, fallback 
 		fallback:    fallback,
 		connections: make(map[*httpsTrackedConn]struct{}),
 	}
-	wrapper.http2Transport = &http2.Transport{
-		DialTLSContext: func(ctx context.Context, _, _ string, _ *tls.STDConfig) (net.Conn, error) {
+	// HTTP/2 prior knowledge: the dialed conn may be a sing tls.Conn wrapper
+	// (not a *crypto/tls.Conn), so the stdlib ALPN upgrade path cannot
+	// observe the negotiated protocol; the ALPN check stays in our dialer.
+	http2Protocols := new(http.Protocols)
+	http2Protocols.SetUnencryptedHTTP2(true)
+	wrapper.http2Transport = &http.Transport{
+		Protocols: http2Protocols,
+		DialTLSContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			resultConn, err := dialer.DialContext(ctx, N.NetworkTCP, serverAddr)
 			if err != nil {
 				return nil, err

@@ -21,8 +21,6 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	sHTTP "github.com/sagernet/sing/protocol/http"
-
-	"golang.org/x/net/http2"
 )
 
 var _ adapter.V2RayMultiplexClientTransport = (*Client)(nil)
@@ -53,10 +51,18 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 			tlsConfig.SetNextProtos([]string{"h2"})
 		}
 		tlsDialer := tls.NewDialer(dialer, tlsConfig)
-		transport = &http2.Transport{
-			ReadIdleTimeout: time.Duration(options.IdleTimeout),
-			PingTimeout:     time.Duration(options.PingTimeout),
-			DialTLSContext: func(ctx context.Context, network, addr string, cfg *tls.STDConfig) (net.Conn, error) {
+		// HTTP/2 prior knowledge: the dialer returns a sing tls.Conn wrapper
+		// (uTLS, reality, or std), which is not a *crypto/tls.Conn, so the
+		// stdlib ALPN upgrade path cannot observe the negotiated protocol.
+		protocols := new(http.Protocols)
+		protocols.SetUnencryptedHTTP2(true)
+		transport = &http.Transport{
+			Protocols: protocols,
+			HTTP2: &http.HTTP2Config{
+				SendPingTimeout: time.Duration(options.IdleTimeout),
+				PingTimeout:     time.Duration(options.PingTimeout),
+			},
+			DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 				return tlsDialer.DialTLSContext(adapter.ContextForMultiplexSession(ctx), M.ParseSocksaddr(addr))
 			},
 		}
@@ -197,6 +203,10 @@ func (c *Client) CloseIdleConnections() {
 }
 
 func (c *Client) Close() error {
-	c.transport.Store(ResetTransport(c.transport.Load()))
+	transport := c.transport.Load()
+	CloseIdleConnections(transport)
+	if stdTransport, ok := transport.(*http.Transport); ok {
+		c.transport.Store(stdTransport.Clone())
+	}
 	return nil
 }

@@ -40,7 +40,6 @@ import (
 
 	utls "github.com/metacubex/utls"
 	"golang.org/x/crypto/hkdf"
-	"golang.org/x/net/http2"
 )
 
 var _ ConfigCompat = (*RealityClientConfig)(nil)
@@ -244,9 +243,15 @@ func (e *RealityClientConfig) ClientHandshake(ctx context.Context, conn net.Conn
 
 func realityClientFallback(ctx context.Context, uConn net.Conn, serverName string, fingerprint utls.ClientHelloID) {
 	defer uConn.Close()
+	// HTTP/2 prior knowledge over the already-handshaked uTLS conn: it is not
+	// a *crypto/tls.Conn, so the stdlib ALPN upgrade path cannot observe the
+	// negotiated protocol.
+	protocols := new(http.Protocols)
+	protocols.SetUnencryptedHTTP2(true)
 	client := &http.Client{
-		Transport: &http2.Transport{
-			DialTLSContext: func(ctx context.Context, network, addr string, config *tls.Config) (net.Conn, error) {
+		Transport: &http.Transport{
+			Protocols: protocols,
+			DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 				return uConn, nil
 			},
 			TLSClientConfig: &tls.Config{

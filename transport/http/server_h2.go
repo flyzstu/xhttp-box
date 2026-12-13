@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/sagernet/sing-box/common/badhttp"
 	"github.com/sagernet/sing-box/log"
@@ -17,8 +18,6 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/pipe"
-
-	"golang.org/x/net/http2"
 )
 
 const http2Preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
@@ -57,22 +56,85 @@ func (s *Server) serveHTTP2(ctx context.Context, conn net.Conn, reader *Reader, 
 	if isStater && serveConn != conn {
 		serveConn = &statedConn{Conn: serveConn, stater: stater}
 	}
-	s.http2Server.ServeConn(serveConn, &http2.ServeConnOpts{
-		Context: ctx,
-		BaseConfig: &http.Server{
-			MaxHeaderBytes: maxHeaderBytes,
-		},
+	server := &http.Server{
 		Handler: &httpHandler{
 			server:    s,
 			handler:   handler,
 			source:    source,
 			plaintext: !isStater,
 		},
-	})
+		Protocols:      s.http2Protocols,
+		HTTP2:          s.http2Config,
+		MaxHeaderBytes: maxHeaderBytes,
+		IdleTimeout:    s.http2IdleTimeout,
+		BaseContext: func(net.Listener) context.Context {
+			return ctx
+		},
+	}
+	// Serve one h2 connection. UnencryptedHTTP2 without HTTP1:
+	// conn.serve peeks the client preface and hands the connection to the
+	// bundled HTTP/2 implementation (prior knowledge), so this works for both
+	// plaintext and TLS-terminated connections; Request.TLS comes from
+	// statedConn.ConnectionState.
+	// (*http.Server).Serve serves the connection on its own goroutine and
+	// returns after Accept reports net.ErrClosed, so completion is tracked by
+	// the connection Close instead of the Serve return value: conn.serve always
+	// closes the connection before it finishes.
+	wrapped := &closeNotifyConn{Conn: serveConn, done: make(chan struct{})}
+	go func() {
+		// Serve returns net.ErrClosed once singleConnListener is exhausted.
+		_ = server.Serve(&singleConnListener{conn: wrapped})
+	}()
+	<-wrapped.done
 	if onClose != nil {
 		onClose(nil)
 	}
 }
+
+// closeNotifyConn signals done when the connection is closed.
+type closeNotifyConn struct {
+	net.Conn
+	closeOnce sync.Once
+	done      chan struct{}
+}
+
+func (c *closeNotifyConn) Close() error {
+	err := c.Conn.Close()
+	c.closeOnce.Do(func() { close(c.done) })
+	return err
+}
+
+// singleConnListener yields exactly one connection, then fails Accept with
+// net.ErrClosed so (*http.Server).Serve returns.
+type singleConnListener struct {
+	conn net.Conn
+}
+
+func (l *singleConnListener) Accept() (net.Conn, error) {
+	conn := l.conn
+	if conn == nil {
+		return nil, net.ErrClosed
+	}
+	l.conn = nil
+	return conn, nil
+}
+
+func (l *singleConnListener) Close() error {
+	return nil
+}
+
+func (l *singleConnListener) Addr() net.Addr {
+	if l.conn != nil {
+		return l.conn.RemoteAddr()
+	}
+	return stubAddr{}
+}
+
+type stubAddr struct{}
+
+func (stubAddr) Network() string { return "tcp" }
+
+func (stubAddr) String() string { return "single-connection" }
 
 type httpHandler struct {
 	server    *Server
