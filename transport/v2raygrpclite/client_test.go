@@ -135,3 +135,106 @@ func TestPlaintextStreamClose(t *testing.T) {
 	echo(t, client, "first")
 	echo(t, client, "second")
 }
+
+// TestTransportCloseKeepsOpenStreams closes the client while a stream is
+// established. Close swaps the transport pointer, and the stream was dialed
+// on the previous one: it must keep echoing through that transport, and a
+// redial must reach the server through the replacement.
+func TestTransportCloseKeepsOpenStreams(t *testing.T) {
+	address := startEchoServer(t)
+	client := NewClient(context.Background(), N.SystemDialer, M.ParseSocksaddr(address), option.V2RayGRPCOptions{
+		ServiceName: "TunService",
+	}, nil)
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	stream, err := client.DialContext(ctx)
+	require.NoError(t, err)
+	defer stream.Close()
+	_, err = stream.Write([]byte("before"))
+	require.NoError(t, err)
+	buffer := make([]byte, len("before"))
+	_, err = io.ReadFull(stream, buffer)
+	require.NoError(t, err)
+	require.Equal(t, "before", string(buffer))
+
+	require.NoError(t, client.Close())
+	_, err = stream.Write([]byte("after close"))
+	require.NoError(t, err)
+	buffer = make([]byte, len("after close"))
+	_, err = io.ReadFull(stream, buffer)
+	require.NoError(t, err)
+	require.Equal(t, "after close", string(buffer))
+
+	redial, err := client.DialContext(ctx)
+	require.NoError(t, err)
+	defer redial.Close()
+	_, err = redial.Write([]byte("redial"))
+	require.NoError(t, err)
+	buffer = make([]byte, len("redial"))
+	_, err = io.ReadFull(redial, buffer)
+	require.NoError(t, err)
+	require.Equal(t, "redial", string(buffer))
+}
+
+// TestTransportCloseConcurrentRedial swaps the transport while streams are
+// being dialed: Close must not race with DialContext's transport read, and
+// every stream has to reach the server.
+func TestTransportCloseConcurrentRedial(t *testing.T) {
+	address := startEchoServer(t)
+	client := NewClient(context.Background(), N.SystemDialer, M.ParseSocksaddr(address), option.V2RayGRPCOptions{
+		ServiceName: "TunService",
+	}, nil)
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	stop := make(chan struct{})
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			client.Close()
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	var waitGroup sync.WaitGroup
+	for index := 0; index < 8; index++ {
+		waitGroup.Add(1)
+		go func() {
+			defer waitGroup.Done()
+			for round := 0; round < 20; round++ {
+				stream, err := client.DialContext(ctx)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				payload := "concurrent"
+				if _, err = stream.Write([]byte(payload)); err != nil {
+					stream.Close()
+					t.Error(err)
+					return
+				}
+				buffer := make([]byte, len(payload))
+				if _, err = io.ReadFull(stream, buffer); err != nil {
+					stream.Close()
+					t.Error(err)
+					return
+				}
+				if string(buffer) != payload {
+					stream.Close()
+					t.Errorf("got %q", buffer)
+					return
+				}
+				stream.Close()
+			}
+		}()
+	}
+	waitGroup.Wait()
+	close(stop)
+	<-closed
+}

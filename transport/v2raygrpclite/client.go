@@ -31,11 +31,24 @@ var defaultClientHeader = http.Header{
 type Client struct {
 	ctx        context.Context
 	serverAddr M.Socksaddr
-	transport  *http.Transport
-	options    option.V2RayGRPCOptions
-	url        *url.URL
-	host       string
-	closeIdle  atomic.Bool
+	// transport is replaced by Close, which must take effect only for the
+	// streams dialed afterwards: in-flight streams and peers that are still
+	// redialing keep the transport they were created with.
+	transport atomic.Pointer[http.Transport]
+	options   option.V2RayGRPCOptions
+	url       *url.URL
+	host      string
+	closeIdle atomic.Bool
+}
+
+// currentTransport is read once per stream: Close swaps the pointer, and a
+// stream must keep the transport it was dialed on.
+func (c *Client) currentTransport() *http.Transport {
+	transport := c.transport.Load()
+	if transport == nil {
+		return nil
+	}
+	return transport
 }
 
 // newMultiplexTransport builds a stdlib HTTP/2-prior-knowledge transport.
@@ -69,11 +82,6 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 		ctx:        ctx,
 		serverAddr: serverAddr,
 		options:    options,
-		transport: newMultiplexTransport(
-			time.Duration(options.IdleTimeout),
-			time.Duration(options.PingTimeout),
-			true,
-		),
 		url: &url.URL{
 			Scheme:  "https",
 			Host:    serverAddr.String(),
@@ -82,12 +90,18 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 		},
 		host: host,
 	}
+	transport := newMultiplexTransport(
+		time.Duration(options.IdleTimeout),
+		time.Duration(options.PingTimeout),
+		true,
+	)
+	client.transport.Store(transport)
 	// The scheme decides whether the transport applies TLS. Plaintext is
 	// HTTP/2 only: the server peeks the client preface before falling back to
 	// HTTP/1, so no upgrade dance is needed.
 	if tlsConfig == nil {
 		client.url.Scheme = "http"
-		client.transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return dialer.DialContext(adapter.ContextForMultiplexSession(ctx), network, M.ParseSocksaddr(addr))
 		}
 	} else {
@@ -95,7 +109,7 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 			tlsConfig.SetNextProtos([]string{"h2"})
 		}
 		tlsDialer := tls.NewDialer(dialer, tlsConfig)
-		client.transport.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		transport.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return tlsDialer.DialTLSContext(adapter.ContextForMultiplexSession(ctx), M.ParseSocksaddr(addr))
 		}
 	}
@@ -104,6 +118,7 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 }
 
 func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
+	transport := c.currentTransport()
 	pipeInReader, pipeInWriter := io.Pipe()
 	requestCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	request := &http.Request{
@@ -117,7 +132,7 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 	keepSession := adapter.KeepSessionFromContext(ctx)
 	conn.onClose = func() {
 		if c.closeIdle.Load() && !keepSession {
-			c.transport.CloseIdleConnections()
+			transport.CloseIdleConnections()
 		}
 	}
 	handshakeTimeout := C.TCPTimeout
@@ -137,7 +152,7 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 		},
 	}))
 	go func() {
-		response, err := c.transport.RoundTrip(request)
+		response, err := transport.RoundTrip(request)
 		handshakeTimer.Stop()
 		if err != nil {
 			if handshakeTimedOut.Load() {
@@ -166,11 +181,19 @@ func (c *Client) SetKeepIdleConnections(keep bool) {
 }
 
 func (c *Client) CloseIdleConnections() {
-	c.transport.CloseIdleConnections()
+	if transport := c.currentTransport(); transport != nil {
+		transport.CloseIdleConnections()
+	}
 }
 
+// Close ends the idle connections of the current transport and swaps in a
+// fresh one, so the next DialContext dials anew. Streams that are still open
+// and peers that are redialing keep the transport they started with: reaching
+// the old transport through the swapped pointer would break them.
 func (c *Client) Close() error {
-	c.transport.CloseIdleConnections()
-	c.transport = c.transport.Clone()
+	previous := c.transport.Swap(c.currentTransport().Clone())
+	if previous != nil {
+		previous.CloseIdleConnections()
+	}
 	return nil
 }
