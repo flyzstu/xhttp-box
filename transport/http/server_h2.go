@@ -37,17 +37,27 @@ func (r *Reader) isHTTP2Preface() (bool, error) {
 	return string(preface) == http2Preface, nil
 }
 
+type connectionStater interface {
+	ConnectionState() tls.ConnectionState
+}
+
+type cachedTLSConn struct {
+	net.Conn
+	connectionStater
+}
+
 func (s *Server) serveHTTP2(ctx context.Context, conn net.Conn, reader *Reader, handler Handler, source M.Socksaddr, onClose N.CloseHandlerFunc) {
+	state, isTLS := conn.(connectionStater)
+	if isTLS && consumeTLSPreface {
+		// isHTTP2Preface has already verified and buffered the complete preface.
+		_, _ = reader.Discard(len(http2Preface))
+	}
 	serveConn := reader.cachedConn(conn)
-	// The connection is handed to the bundled server as it is. A TLS conn
-	// stays a *tls.Conn so conn.serve runs its TLS branch: that branch is the
-	// only way a negotiated "h2" is served, and it is what sets Request.TLS.
-	// A cleartext conn stays without ConnectionState so conn.serve takes the
-	// UnencryptedHTTP2 branch instead: any conn answering ConnectionState
-	// would look like TLS there, and the negotiated h2 would be dropped as an
-	// HTTP/1 connection. serveConn differs from conn only when the preface
-	// peek left bytes in the reader.
-	_, isTLS := serveConn.(*tls.Conn)
+	// Peeking the preface wraps the connection in a buffered reader. Keep
+	// the original TLS state so HTTP/2 can distinguish :scheme=https.
+	if isTLS {
+		serveConn = &cachedTLSConn{serveConn, state}
+	}
 	closed := make(chan struct{})
 	var closeOnce sync.Once
 	server := &http.Server{
@@ -74,6 +84,16 @@ func (s *Server) serveHTTP2(ctx context.Context, conn net.Conn, reader *Reader, 
 		BaseContext: func(net.Listener) context.Context {
 			return ctx
 		},
+	}
+	if isTLS && consumeTLSPreface {
+		if err := serveBufferedTLS(ctx, server, serveConn); err != nil {
+			s.finishConnection(ctx, serveConn, source, onClose, err)
+			return
+		}
+		if onClose != nil {
+			onClose(nil)
+		}
+		return
 	}
 	go func() {
 		// Serve returns net.ErrClosed once singleConnListener is exhausted.
@@ -200,11 +220,8 @@ func (h *httpHandler) serveConnect(ctx context.Context, writer http.ResponseWrit
 }
 
 func (h *httpHandler) serveForward(ctx context.Context, writer http.ResponseWriter, request *http.Request, source M.Socksaddr) {
-	// The bundled HTTP/2 server builds request.URL from :path only (internal/httpcommon.NewServerRequest),
-	// and after the cleartext preface it moves :authority to Host while URL.Host stays empty: only a
-	// *tls.Conn keeps it (net/http unencryptedTLSConn). :scheme survives as request.TLS alone, which is
-	// nil on a cleartext connection, where http and https targets are therefore indistinguishable.
-	// quic-go/http3 sets URL.Scheme.
+	// The HTTP/2 server maps :scheme=https to Request.TLS. Without a TLS
+	// connection both schemes look identical. HTTP/3 supplies URL.Scheme.
 	if request.URL.Scheme == "" {
 		if h.plaintext {
 			h.server.logger.ErrorContext(ctx, "process connection from ", source, ": forward request over cleartext HTTP/2")

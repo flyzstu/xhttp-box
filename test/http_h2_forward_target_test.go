@@ -72,7 +72,11 @@ func TestHTTPForwardHTTP2Target(t *testing.T) {
 	require.Equal(t, origin.host(), response.Header.Get("X-Host"))
 	require.Equal(t, int32(1), origin.connections.Load())
 
-	// The origin never sees the proxy credentials: the forward path strips
-	// them before the exchange leaves the proxy.
+	// HTTPS targets require CONNECT. Losing TLS state would forward this
+	// request as cleartext to the same origin.
+	response, err = clientConn.RoundTrip(forwardRequest(t, "https://"+origin.host()+"/"))
+	require.NoError(t, err)
+	response.Body.Close()
+	require.Equal(t, http.StatusBadRequest, response.StatusCode)
 	require.Equal(t, int32(1), origin.connections.Load())
 }
