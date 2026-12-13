@@ -75,13 +75,7 @@ func (c *Client) roundTripHTTP2(ctx context.Context, clientConn *http2ClientConn
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		// golang.org/x/net/http2 has no exported sentinel for a peer that lacks
-		// SETTINGS_ENABLE_CONNECT_PROTOCOL; it returns errExtendedConnectNotSupported
-		// ("net/http: extended connect not supported by peer") from RoundTrip.
-		if strings.Contains(err.Error(), "extended connect not supported") {
-			return nil, E.Cause1(errExtendedConnectUnsupported, err)
-		}
-		return nil, E.Cause(err, "HTTP/2 CONNECT")
+		return nil, classifyConnectError(err)
 	}
 	if response.StatusCode != http.StatusOK {
 		response.Body.Close()
@@ -96,6 +90,22 @@ func (c *Client) roundTripHTTP2(ctx context.Context, clientConn *http2ClientConn
 		localAddr:  M.Socksaddr{},
 		remoteAddr: destination,
 	}, nil
+}
+
+// classifyConnectError maps what the bundled HTTP/2 client reports back to
+// the sentinels openTunnel acts on.
+//
+// The client refuses a ":protocol" CONNECT until the peer's first SETTINGS
+// arrived, and reports the outcome as "net/http: extended connect not
+// supported by peer" when the peer did not announce
+// SETTINGS_ENABLE_CONNECT_PROTOCOL, or as the stream reset (GOAWAY,
+// PROTOCOL_ERROR, INTERNAL_ERROR) when the peer did announce it but rejected
+// the request itself. Only the first case is a capability answer.
+func classifyConnectError(err error) error {
+	if strings.Contains(err.Error(), "extended connect not supported") {
+		return E.Cause1(errExtendedConnectUnsupported, err)
+	}
+	return E.Cause(err, "HTTP/2 CONNECT")
 }
 
 func (c *Client) connectAndClose(ctx context.Context, conn net.Conn, destination M.Socksaddr) (net.Conn, error) {
