@@ -97,8 +97,10 @@ func (s *benchRuleSet) RegisterCallback(adapter.RuleSetUpdateCallback) *list.Ele
 }
 func (s *benchRuleSet) UnregisterCallback(*list.Element[adapter.RuleSetUpdateCallback]) {}
 func (s *benchRuleSet) Close() error                                                    { return nil }
-func (s *benchRuleSet) Match(metadata *adapter.InboundContext) bool                     { return s.rule.Match(metadata) }
-func (s *benchRuleSet) String() string                                                  { return "rule_set=" + s.name }
+
+func (s *benchRuleSet) Match(metadata *adapter.InboundContext) bool { return s.rule.Match(metadata) }
+
+func (s *benchRuleSet) String() string { return "rule_set=" + s.name }
 
 // -- synthetic configuration ------------------------------------------------
 
