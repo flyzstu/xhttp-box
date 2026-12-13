@@ -57,7 +57,8 @@ type InboundContext struct {
 
 	// power report
 
-	RouteRule     string
+	// matched rule, kept as an object; consumers format it lazily
+	RouteRule     Rule
 	RouteOutbound string
 	OutboundChain []Outbound
 

@@ -44,11 +44,15 @@ func PeekStream(ctx context.Context, metadata *adapter.InboundContext, conn net.
 	deadline := time.Now().Add(timeout)
 	var sniffError error
 	readers := make([]io.Reader, len(buffers)+1)
+	byteReaders := make([]*bytes.Reader, len(buffers)+1)
 	for i, it := range buffers {
-		readers[i] = bytes.NewReader(it.Bytes())
+		bufferReader := bytes.NewReader(it.Bytes())
+		readers[i] = bufferReader
+		byteReaders[i] = bufferReader
 	}
 	lastReader := bytes.NewReader(nil)
 	readers[len(buffers)] = lastReader
+	byteReaders[len(buffers)] = lastReader
 	for i := 0; ; i++ {
 		err := conn.SetReadDeadline(deadline)
 		if err != nil {
@@ -65,8 +69,12 @@ func PeekStream(ctx context.Context, metadata *adapter.InboundContext, conn net.
 		lastReader.Reset(buffer.Bytes())
 		sniffError = nil
 		for _, sniffer := range sniffers {
-			reader := io.MultiReader(readers...)
-			err = sniffer(ctx, metadata, reader)
+			// rewind every reader so each sniffer sees the full stream,
+			// including bytes a previous sniffer already consumed
+			for _, byteReader := range byteReaders {
+				_, _ = byteReader.Seek(0, io.SeekStart)
+			}
+			err = sniffer(ctx, metadata, io.MultiReader(readers...))
 			if err == nil {
 				return nil
 			}

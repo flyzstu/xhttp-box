@@ -530,7 +530,9 @@ func (d *DefaultDialer) dialAttribution(ctx context.Context, destination M.Socks
 			PackageNames: metadata.ProcessInfo.AndroidPackageNames,
 		}
 	}
-	attribution.Rule = metadata.RouteRule
+	if metadata.RouteRule != nil {
+		attribution.Rule = metadata.RouteRule.String()
+	}
 	attribution.Outbound = metadata.Outbound
 	attribution.Chain = common.Map(metadata.OutboundChain, adapter.Outbound.Tag)
 	slices.Reverse(attribution.Chain)

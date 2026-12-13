@@ -157,7 +157,7 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
 		conn = bufio.NewCachedConn(conn, buffer)
 	}
 	if selectedRule != nil {
-		metadata.RouteRule = selectedRule.String()
+		metadata.RouteRule = selectedRule
 	}
 	metadata.RouteOutbound = selectedOutbound.Tag()
 	metadata.OutboundChain = chain
@@ -323,7 +323,7 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 		N.PutPacketBuffer(buffer)
 	}
 	if selectedRule != nil {
-		metadata.RouteRule = selectedRule.String()
+		metadata.RouteRule = selectedRule
 	}
 	metadata.RouteOutbound = selectedOutbound.Tag()
 	metadata.OutboundChain = chain
@@ -358,12 +358,7 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
 		if !currentRule.Match(&metadata) {
 			continue
 		}
-		ruleDescription := currentRule.String()
-		if ruleDescription != "" {
-			r.logger.DebugContext(ctx, "pre-match[", currentRuleIndex, "] ", currentRule, " => ", currentRule.Action())
-		} else {
-			r.logger.DebugContext(ctx, "pre-match[", currentRuleIndex, "] => ", currentRule.Action())
-		}
+		r.logger.DebugContext(ctx, "pre-match[", currentRuleIndex, R.MatchLogTail(currentRule), currentRule.Action())
 		switch action := currentRule.Action().(type) {
 		case *R.RuleActionSniff:
 			if metadata.Network == N.NetworkICMP {
@@ -635,12 +630,7 @@ match:
 		if !currentRule.Match(metadata) {
 			continue
 		}
-		ruleDescription := currentRule.String()
-		if ruleDescription != "" {
-			r.logger.DebugContext(ctx, "match[", currentRuleIndex, "] ", currentRule, " => ", currentRule.Action())
-		} else {
-			r.logger.DebugContext(ctx, "match[", currentRuleIndex, "] => ", currentRule.Action())
-		}
+		r.logger.DebugContext(ctx, "match[", currentRuleIndex, R.MatchLogTail(currentRule), currentRule.Action())
 		var routeOptions *R.RuleActionRouteOptions
 		switch action := currentRule.Action().(type) {
 		case *R.RuleActionRoute:
