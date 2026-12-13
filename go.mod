@@ -200,3 +200,5 @@ require (
 )
 
 replace github.com/metacubex/utls => github.com/flyzstu/utls v1.8.7-chrome152.3
+
+replace github.com/anytls/sing-anytls => github.com/flyzstu/sing-anytls v0.0.13-xhttp.1
