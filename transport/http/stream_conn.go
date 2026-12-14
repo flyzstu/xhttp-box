@@ -80,13 +80,22 @@ func (c *clientStreamConn) NeedAdditionalReadDeadline() bool {
 	return true
 }
 
-type clientTunnelConn struct {
-	N.ExtendedConn
-	streamConn *clientStreamConn
+type tunnelStream interface {
+	net.Conn
+	N.WriteCloser
 }
 
-func newClientTunnelConn(streamConn *clientStreamConn) *clientTunnelConn {
+type clientTunnelConn struct {
+	N.ExtendedConn
+	streamConn tunnelStream
+}
+
+func newClientTunnelConn(streamConn tunnelStream) *clientTunnelConn {
 	return &clientTunnelConn{ExtendedConn: deadline.NewConn(streamConn), streamConn: streamConn}
+}
+
+func (c *clientTunnelConn) NeedHandshakeForWrite() bool {
+	return N.NeedHandshakeForWrite(c.streamConn)
 }
 
 func (c *clientTunnelConn) CloseWrite() error {

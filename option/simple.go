@@ -81,6 +81,7 @@ func (o HTTPInboundOptions) DescribeSchema(builder schema.Builder) (*schema.Node
 }
 
 type _HTTPOutboundOptions struct {
+	EarlyConnect *bool `json:"early_connect,omitempty"`
 	DialerOptions
 	ServerOptions
 	Username string `json:"username,omitempty"`

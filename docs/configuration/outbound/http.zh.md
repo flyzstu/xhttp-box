@@ -66,6 +66,10 @@ HTTP 版本。
 
 当为 `3` 时，[HTTP2 字段](#http2-字段) 替换为 [QUIC 字段](#quic-字段)。
 
+#### early_connect
+
+仅适用于 HTTP/2 TCP CONNECT。`http` 默认关闭，`represents3` 默认开启。开启后，代理可能在确认隧道前收到业务数据，拒绝连接的错误可能在读写时才返回。关闭后，拨号会等待代理确认。
+
 #### disable_version_fallback
 
 !!! question "自 sing-box 1.15.0 起"

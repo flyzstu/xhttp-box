@@ -66,6 +66,10 @@ Available values: `1`, `2`, `3`.
 
 When `3`, [HTTP2 Fields](#http2-fields) are replaced by [QUIC Fields](#quic-fields).
 
+#### early_connect
+
+Only applies to HTTP/2 TCP CONNECT. Defaults to false for `http` and true for `represents3`. When enabled, payload can reach the proxy before it confirms the tunnel. Rejection may surface during I/O. Disable to wait for confirmation during dial.
+
 #### disable_version_fallback
 
 !!! question "Since sing-box 1.15.0"

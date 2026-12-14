@@ -56,8 +56,13 @@ func newHTTPOutbound(ctx context.Context, logger log.ContextLogger, tag string, 
 	if err != nil {
 		return nil, err
 	}
+	earlyConnect := outboundType == C.TypeRepresents3
+	if options.EarlyConnect != nil {
+		earlyConnect = *options.EarlyConnect
+	}
 	headers := options.Headers.Build()
 	client, err := http.NewClientWithTLS(ctx, logger, outboundDialer, options.ServerOptions, common.PtrValueOrDefault(options.TLS), http.ClientOptions{
+		EarlyConnect:           earlyConnect,
 		Username:               options.Username,
 		Password:               options.Password,
 		Path:                   options.Path,

@@ -35,6 +35,7 @@ type tlsDialer interface {
 }
 
 type ClientOptions struct {
+	EarlyConnect           bool
 	Dialer                 N.Dialer
 	HTTP1Dialer            N.Dialer
 	RawDialer              N.Dialer
@@ -61,6 +62,7 @@ type http3Client interface {
 var NewHTTP3Client func(options ClientOptions, authorization string) (http3Client, error)
 
 type Client struct {
+	earlyConnect                    bool
 	dialer                          N.Dialer
 	http1Dialer                     N.Dialer
 	tlsDialer                       tlsDialer
@@ -123,6 +125,7 @@ func NewClientWithTLS(ctx context.Context, logger logger.ContextLogger, outbound
 
 func NewClient(options ClientOptions) (*Client, error) {
 	client := &Client{
+		earlyConnect:           options.EarlyConnect,
 		dialer:                 options.Dialer,
 		http1Dialer:            options.HTTP1Dialer,
 		server:                 options.Server,
