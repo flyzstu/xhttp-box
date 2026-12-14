@@ -3,12 +3,12 @@ package http
 import (
 	"context"
 	"io"
-	"math"
 	"net"
 	"net/http"
 	"slices"
 	"time"
 
+	"github.com/sagernet/sing-box/common/httpclient"
 	"github.com/sagernet/sing-box/common/listener"
 	"github.com/sagernet/sing-box/common/tls"
 	C "github.com/sagernet/sing-box/constant"
@@ -73,10 +73,11 @@ func NewServer(options ServerOptions) *Server {
 		protocols := new(http.Protocols)
 		protocols.SetUnencryptedHTTP2(true)
 		server.http2Protocols = protocols
+		streamWindow, connWindow := httpclient.ResolveHTTP2ReceiveWindows(options.HTTP2Options)
 		server.http2Config = &http.HTTP2Config{
 			MaxConcurrentStreams:          int(max(options.HTTP2Options.MaxConcurrentStreams, 0)),
-			MaxReceiveBufferPerConnection: int(min(options.HTTP2Options.ConnectionReceiveWindow.Value(), math.MaxInt32)),
-			MaxReceiveBufferPerStream:     int(min(options.HTTP2Options.StreamReceiveWindow.Value(), math.MaxInt32)),
+			MaxReceiveBufferPerConnection: connWindow,
+			MaxReceiveBufferPerStream:     streamWindow,
 			SendPingTimeout:               time.Duration(options.HTTP2Options.KeepAlivePeriod),
 			PingTimeout:                   time.Duration(options.HTTP2Options.IdleTimeout),
 		}

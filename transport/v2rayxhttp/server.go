@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/httpclient"
 	"github.com/sagernet/sing-box/common/tls"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
@@ -67,6 +68,10 @@ func NewServer(ctx context.Context, logger logger.ContextLogger, options option.
 			protocols.SetUnencryptedHTTP2(true)
 			return protocols
 		}(),
+		HTTP2: &http.HTTP2Config{
+			MaxReceiveBufferPerStream:     httpclient.DefaultHTTP2StreamReceiveWindow,
+			MaxReceiveBufferPerConnection: httpclient.DefaultHTTP2ConnectionReceiveWindow,
+		},
 		BaseContext: func(net.Listener) context.Context { return ctx },
 		ConnContext: func(ctx context.Context, conn net.Conn) context.Context { return log.ContextWithNewID(ctx) },
 	}
