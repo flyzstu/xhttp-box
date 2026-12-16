@@ -148,7 +148,7 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
 	if selectedRule == nil {
 		selectedOutbound = r.outbound.Default()
 	}
-	chain, err := resolveOutbound(selectedOutbound, N.NetworkTCP)
+	chain, err := resolveOutbound(make([]adapter.Outbound, 0, 2), selectedOutbound, N.NetworkTCP)
 	if err != nil {
 		buf.ReleaseMulti(buffers)
 		return err
@@ -175,8 +175,8 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
 	return nil
 }
 
-func resolveOutbound(outbound adapter.Outbound, network string) ([]adapter.Outbound, error) {
-	chain := []adapter.Outbound{outbound}
+func resolveOutbound(chain []adapter.Outbound, outbound adapter.Outbound, network string) ([]adapter.Outbound, error) {
+	chain = append(chain, outbound)
 	for {
 		group, isGroup := outbound.(adapter.OutboundGroup)
 		if !isGroup {
@@ -195,16 +195,31 @@ func resolveOutbound(outbound adapter.Outbound, network string) ([]adapter.Outbo
 }
 
 func registerInterrupt(chain []adapter.Outbound, closer io.Closer, onClose N.CloseHandlerFunc) N.CloseHandlerFunc {
+	var first func()
 	var removers []func()
 	for _, outbound := range chain {
 		group, isGroup := outbound.(adapter.OutboundGroup)
 		if !isGroup {
 			continue
 		}
-		removers = append(removers, group.AttachConnection(closer))
+		remove := group.AttachConnection(closer)
+		if first == nil {
+			first = remove
+		} else {
+			if removers == nil {
+				removers = make([]func(), 0, len(chain))
+				removers = append(removers, first)
+			}
+			removers = append(removers, remove)
+		}
 	}
-	if len(removers) == 0 {
+	if first == nil {
 		return onClose
+	}
+	if removers == nil {
+		return N.AppendClose(onClose, func(it error) {
+			first()
+		})
 	}
 	return N.AppendClose(onClose, func(it error) {
 		for _, remove := range removers {
@@ -313,7 +328,7 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 	if selectedRule == nil || selectReturn {
 		selectedOutbound = r.outbound.Default()
 	}
-	chain, err := resolveOutbound(selectedOutbound, N.NetworkUDP)
+	chain, err := resolveOutbound(make([]adapter.Outbound, 0, 2), selectedOutbound, N.NetworkUDP)
 	if err != nil {
 		N.ReleaseMultiPacketBuffer(packetBuffers)
 		return err
@@ -510,7 +525,8 @@ func (r *Router) preMatchFlow(ctx context.Context, metadata *adapter.InboundCont
 			return continueResult
 		}
 	}
-	chain, err := resolveOutbound(outbound, metadata.Network)
+	var chainBuf [4]adapter.Outbound
+	chain, err := resolveOutbound(chainBuf[:0], outbound, metadata.Network)
 	if err != nil {
 		return continueResult
 	}

@@ -78,7 +78,7 @@ func (c *Client) connectHTTP2(ctx context.Context, clientConn *http2ClientConn, 
 		request:       request,
 		writer:        pipeWriter,
 		cancel:        cancel,
-		localAddr:     M.Socksaddr{},
+		localAddr:     emptyAddr,
 		remoteAddr:    destination,
 		handshakeDone: make(chan struct{}),
 	}
@@ -86,6 +86,8 @@ func (c *Client) connectHTTP2(ctx context.Context, clientConn *http2ClientConn, 
 	go streamConn.runHandshake(handshakeCtx, finish)
 	return newClientTunnelConn(streamConn), nil
 }
+
+var emptyAddr net.Addr = M.Socksaddr{}
 
 type earlyHTTP2StreamConn struct {
 	clientConn *http2ClientConn
@@ -282,7 +284,7 @@ func (c *Client) roundTripHTTP2(ctx context.Context, clientConn *http2ClientConn
 		reader:     response.Body,
 		writer:     pipeWriter,
 		cancel:     cancel,
-		localAddr:  M.Socksaddr{},
+		localAddr:  emptyAddr,
 		remoteAddr: destination,
 	}, nil
 }

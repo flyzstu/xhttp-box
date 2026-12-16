@@ -117,8 +117,8 @@ func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 			}
 			session.startStream(request.Body)
 			_ = http.NewResponseController(writer).EnableFullDuplex()
-			writer.Header().Set("X-Accel-Buffering", "no")
-			writer.Header().Set("Cache-Control", "no-store")
+			writer.Header()["X-Accel-Buffering"] = headerNo
+			writer.Header()["Cache-Control"] = headerNoStore
 			writer.WriteHeader(http.StatusOK)
 			if flusher, ok := writer.(http.Flusher); ok {
 				flusher.Flush()
@@ -164,7 +164,7 @@ func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 			s.invalid(writer, request, http.StatusConflict, E.New("closed xhttp session"))
 			return
 		}
-		writer.Header().Set("Cache-Control", "no-store")
+		writer.Header()["Cache-Control"] = headerNoStore
 		writer.WriteHeader(http.StatusOK)
 		return
 	}
@@ -178,10 +178,10 @@ func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	if request.Body != nil {
 		_ = http.NewResponseController(writer).EnableFullDuplex()
 	}
-	writer.Header().Set("X-Accel-Buffering", "no")
-	writer.Header().Set("Cache-Control", "no-store")
+	writer.Header()["X-Accel-Buffering"] = headerNo
+	writer.Header()["Cache-Control"] = headerNoStore
 	if !s.config.noSSEHeader {
-		writer.Header().Set("Content-Type", "text/event-stream")
+		writer.Header()["Content-Type"] = headerEventStream
 	}
 	writer.WriteHeader(http.StatusOK)
 	if flusher, ok := writer.(http.Flusher); ok {
@@ -283,11 +283,12 @@ func (s *Server) closeSession(id string, session *serverSession) {
 func (s *Server) writeCORS(writer http.ResponseWriter, request *http.Request) {
 	origin := request.Header.Get("Origin")
 	if origin == "" {
-		origin = "*"
+		writer.Header()["Access-Control-Allow-Origin"] = headerWildcard
+	} else {
+		writer.Header().Set("Access-Control-Allow-Origin", origin)
 	}
-	writer.Header().Set("Access-Control-Allow-Origin", origin)
 	if s.config.sessionPlacement == placementCookie || s.config.seqPlacement == placementCookie || s.config.dataPlacement == placementCookie || s.config.paddingPlacement == placementCookie {
-		writer.Header().Set("Access-Control-Allow-Credentials", "true")
+		writer.Header()["Access-Control-Allow-Credentials"] = headerTrue
 	}
 }
 
@@ -329,6 +330,13 @@ func (s *Server) Close() error {
 type packet struct {
 	sequence uint64
 	payload  []byte
+	backing  *packetBuffer
+}
+
+func (p *packet) release() {
+	p.backing.release()
+	p.backing = nil
+	p.payload = nil
 }
 
 type pushResult uint8
@@ -354,7 +362,7 @@ type serverSession struct {
 
 	packetMu   sync.Mutex
 	packetCond *sync.Cond
-	pending    map[uint64][]byte
+	pending    map[uint64]packet
 	ready      []packet
 	next       uint64
 	buffered   int
@@ -394,11 +402,11 @@ func (s *serverSession) copyPackets() {
 		}
 		s.packetMu.Unlock()
 		if _, err := s.writer.Write(item.payload); err != nil {
-			releasePacketBuffer(item.payload)
+			item.release()
 			s.close()
 			return
 		}
-		releasePacketBuffer(item.payload)
+		item.release()
 		s.packetMu.Lock()
 		if s.buffered > 0 {
 			s.buffered--
@@ -440,14 +448,14 @@ func (s *serverSession) receivePacket(request *http.Request, config *config, seq
 	}()
 
 	limit := config.scMaxPost.random()
-	payload, err := config.extractPacketPayload(request, limit)
+	payload, backing, err := config.extractPacketPayloadBuffer(request, limit)
 	if err != nil || len(payload) > limit {
-		releasePacketBuffer(payload)
+		backing.release()
 		return pushInvalid
 	}
-	result := s.push(request.Context(), packet{sequence: sequence, payload: payload})
+	result := s.push(request.Context(), packet{sequence: sequence, payload: payload, backing: backing})
 	if result != pushAccepted {
-		releasePacketBuffer(payload)
+		backing.release()
 	}
 	return result
 }
@@ -473,7 +481,7 @@ func (s *serverSession) push(ctx context.Context, item packet) pushResult {
 			return pushCanceled
 		}
 		if s.duplicateLocked(item.sequence) {
-			releasePacketBuffer(item.payload)
+			item.release()
 			return pushAccepted
 		}
 		if s.buffered >= s.maxPackets {
@@ -497,9 +505,9 @@ func (s *serverSession) push(ctx context.Context, item packet) pushResult {
 		}
 		if item.sequence > s.next {
 			if s.pending == nil {
-				s.pending = make(map[uint64][]byte)
+				s.pending = make(map[uint64]packet)
 			}
-			s.pending[item.sequence] = item.payload
+			s.pending[item.sequence] = item
 			s.buffered++
 			return pushAccepted
 		}
@@ -507,12 +515,12 @@ func (s *serverSession) push(ctx context.Context, item packet) pushResult {
 		s.buffered++
 		s.next++
 		for {
-			payload, loaded := s.pending[s.next]
+			queued, loaded := s.pending[s.next]
 			if !loaded {
 				break
 			}
 			delete(s.pending, s.next)
-			s.ready = append(s.ready, packet{sequence: s.next, payload: payload})
+			s.ready = append(s.ready, queued)
 			s.next++
 		}
 		s.packetCond.Broadcast()
@@ -547,12 +555,12 @@ func (s *serverSession) close() {
 		_ = s.writer.Close()
 		s.markConnected()
 		s.packetMu.Lock()
-		for sequence, payload := range s.pending {
-			releasePacketBuffer(payload)
+		for sequence, item := range s.pending {
+			item.release()
 			delete(s.pending, sequence)
 		}
 		for index := range s.ready {
-			releasePacketBuffer(s.ready[index].payload)
+			s.ready[index].release()
 			s.ready[index] = packet{}
 		}
 		s.ready = nil

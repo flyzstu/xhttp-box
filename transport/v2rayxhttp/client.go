@@ -400,8 +400,8 @@ func (c *splitConn) Close() error {
 	})
 	return err
 }
-func (c *splitConn) LocalAddr() net.Addr              { return M.Socksaddr{} }
-func (c *splitConn) RemoteAddr() net.Addr             { return M.Socksaddr{} }
+func (c *splitConn) LocalAddr() net.Addr              { return emptyAddr }
+func (c *splitConn) RemoteAddr() net.Addr             { return emptyAddr }
 func (c *splitConn) SetDeadline(time.Time) error      { return os.ErrInvalid }
 func (c *splitConn) SetReadDeadline(time.Time) error  { return os.ErrInvalid }
 func (c *splitConn) SetWriteDeadline(time.Time) error { return os.ErrInvalid }
@@ -411,7 +411,7 @@ type packetWriter struct {
 	target     *clientTarget
 	xmuxClient *xmuxClient
 	sessionID  string
-	packets    chan []byte
+	packets    chan *packetBuffer
 	closed     chan struct{}
 	once       sync.Once
 	done       chan struct{}
@@ -420,7 +420,7 @@ type packetWriter struct {
 }
 
 func newPacketWriter(ctx context.Context, target *clientTarget, xmuxClient *xmuxClient, sessionID string) *packetWriter {
-	writer := &packetWriter{ctx: ctx, target: target, xmuxClient: xmuxClient, sessionID: sessionID, packets: make(chan []byte, target.config.maxBufferedPosts), closed: make(chan struct{}), done: make(chan struct{})}
+	writer := &packetWriter{ctx: ctx, target: target, xmuxClient: xmuxClient, sessionID: sessionID, packets: make(chan *packetBuffer, target.config.maxBufferedPosts), closed: make(chan struct{}), done: make(chan struct{})}
 	go writer.run()
 	return writer
 }
@@ -434,18 +434,18 @@ func (w *packetWriter) Write(payload []byte) (int, error) {
 	default:
 	}
 	copyPayload := acquirePacketBuffer(len(payload))
-	copy(copyPayload, payload)
+	copy(copyPayload.data, payload)
 	select {
 	case w.packets <- copyPayload:
 		return len(payload), nil
 	case <-w.done:
-		releasePacketBuffer(copyPayload)
+		copyPayload.release()
 		return 0, w.err
 	case <-w.closed:
-		releasePacketBuffer(copyPayload)
+		copyPayload.release()
 		return 0, net.ErrClosed
 	case <-w.ctx.Done():
-		releasePacketBuffer(copyPayload)
+		copyPayload.release()
 		return 0, w.ctx.Err()
 	}
 }
@@ -464,14 +464,16 @@ func (w *packetWriter) run() {
 		}
 	}()
 	for {
-		var first []byte
+		var payload []byte
 		if remainder != nil {
 			// Flush an unsent tail before waiting for new data; otherwise a
 			// write larger than one post limit could stall indefinitely.
-			first, remainder = remainder, nil
+			payload, remainder = remainder, nil
 		} else {
 			select {
-			case first = <-w.packets:
+			case first := <-w.packets:
+				backing = first
+				payload = first.data
 			case <-w.closed:
 				return
 			case <-w.ctx.Done():
@@ -479,25 +481,21 @@ func (w *packetWriter) run() {
 			}
 		}
 		limit := w.target.config.scMaxPost.random()
-		payload := first
-		if backing == nil {
-			backing = newPacketBuffer(first)
-		}
 		// Coalesce already queued writes into the same post. A single write is
 		// sent in place, so the common path copies the payload only once in
 		// Write instead of once here as well.
 		for len(payload) < limit {
 			select {
 			case next := <-w.packets:
-				if len(next) > cap(payload)-len(payload) {
-					grown := acquirePacketBuffer(max(2*len(payload), len(payload)+len(next)))
-					copy(grown, payload)
+				if len(next.data) > cap(payload)-len(payload) {
+					grown := acquirePacketBuffer(max(2*len(payload), len(payload)+len(next.data)))
+					copy(grown.data, payload)
 					backing.release()
-					backing = newPacketBuffer(grown)
-					payload = grown[:len(payload)]
+					backing = grown
+					payload = grown.data[:len(payload)]
 				}
-				payload = append(payload, next...)
-				releasePacketBuffer(next)
+				payload = append(payload, next.data...)
+				next.release()
 			default:
 				goto flush
 			}

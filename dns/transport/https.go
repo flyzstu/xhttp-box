@@ -32,8 +32,9 @@ import (
 const MimeType = "application/dns-message"
 
 var (
-	_ adapter.DNSTransport         = (*HTTPSTransport)(nil)
-	_ adapter.IdleConnectionKeeper = (*HTTPSTransport)(nil)
+	_              adapter.DNSTransport         = (*HTTPSTransport)(nil)
+	_              adapter.IdleConnectionKeeper = (*HTTPSTransport)(nil)
+	mimeTypeHeader                              = []string{MimeType}
 )
 
 func RegisterHTTPS(registry *dns.TransportRegistry) {
@@ -45,6 +46,7 @@ type HTTPSTransport struct {
 	logger           logger.ContextLogger
 	dialer           N.Dialer
 	destination      *url.URL
+	destinationURL   string
 	headers          http.Header
 	serverAddr       M.Socksaddr
 	fallback         *atomic.Bool
@@ -136,6 +138,7 @@ func NewHTTPSRaw(
 		logger:           logger,
 		dialer:           dialer,
 		destination:      destination,
+		destinationURL:   destination.String(),
 		headers:          headers,
 		serverAddr:       serverAddr,
 		fallback:         fallback,
@@ -218,14 +221,18 @@ func (t *HTTPSTransport) exchange(ctx context.Context, message *mDNS.Msg) (*mDNS
 		requestBuffer.Release()
 		return nil, err
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, t.destination.String(), bytes.NewReader(rawMessage))
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, t.destinationURL, bytes.NewReader(rawMessage))
 	if err != nil {
 		requestBuffer.Release()
 		return nil, err
 	}
-	request.Header = t.headers.Clone()
-	request.Header.Set("Content-Type", MimeType)
-	request.Header.Set("Accept", MimeType)
+	if len(t.headers) > 0 {
+		request.Header = t.headers.Clone()
+	} else {
+		request.Header = make(http.Header, 2)
+	}
+	request.Header["Content-Type"] = mimeTypeHeader
+	request.Header["Accept"] = mimeTypeHeader
 	t.transportAccess.Lock()
 	currentTransport := t.transport
 	t.transportAccess.Unlock()

@@ -44,8 +44,11 @@ func (c *responseConn) Close() error {
 	c.closed = true
 	return nil
 }
-func (c *responseConn) LocalAddr() net.Addr              { return M.Socksaddr{} }
-func (c *responseConn) RemoteAddr() net.Addr             { return M.Socksaddr{} }
+
+var emptyAddr net.Addr = M.Socksaddr{}
+
+func (c *responseConn) LocalAddr() net.Addr              { return emptyAddr }
+func (c *responseConn) RemoteAddr() net.Addr             { return emptyAddr }
 func (c *responseConn) SetDeadline(time.Time) error      { return os.ErrInvalid }
 func (c *responseConn) SetReadDeadline(time.Time) error  { return os.ErrInvalid }
 func (c *responseConn) SetWriteDeadline(time.Time) error { return os.ErrInvalid }

@@ -199,6 +199,21 @@ func (c *config) applyPadding(request *http.Request) {
 	case placementQuery:
 		request.URL.RawQuery = appendQuery(request.URL.RawQuery, key, value)
 	case placementQueryInHeader:
+		if request.URL.RawQuery == "" && request.URL.User == nil && request.URL.Opaque == "" && request.URL.Fragment == "" && !strings.ContainsAny(key, "&=;%+ ") {
+			escapedPath := request.URL.EscapedPath()
+			var b strings.Builder
+			b.Grow(len(request.URL.Scheme) + 3 + len(request.URL.Host) + len(escapedPath) + 1 + len(key) + 1 + len(value))
+			b.WriteString(request.URL.Scheme)
+			b.WriteString("://")
+			b.WriteString(request.URL.Host)
+			b.WriteString(escapedPath)
+			b.WriteByte('?')
+			b.WriteString(key)
+			b.WriteByte('=')
+			b.WriteString(value)
+			request.Header.Set(header, b.String())
+			return
+		}
 		copyURL := *request.URL
 		copyURL.RawQuery = appendQuery(copyURL.RawQuery, key, value)
 		request.Header.Set(header, copyURL.String())
@@ -296,17 +311,34 @@ func tokenPrefix(value string, length int) string {
 	return value[:low]
 }
 
+var (
+	headerNoStore     = []string{"no-store"}
+	headerNo          = []string{"no"}
+	headerEventStream = []string{"text/event-stream"}
+	headerGRPC        = []string{"application/grpc"}
+	headerWildcard    = []string{"*"}
+	headerTrue        = []string{"true"}
+)
+
 func (c *config) fillStreamRequest(request *http.Request, sessionID string) {
-	request.Header = c.headers.Clone()
+	if len(c.headers) > 0 {
+		request.Header = c.headers.Clone()
+	} else if request.Header == nil {
+		request.Header = make(http.Header, 2)
+	}
 	c.applyPadding(request)
 	c.applyMetadata(request, sessionID, "")
 	if request.Body != nil && !c.noGRPCHeader {
-		request.Header.Set("Content-Type", "application/grpc")
+		request.Header["Content-Type"] = headerGRPC
 	}
 }
 
 func (c *config) fillPacketRequest(request *http.Request, sessionID string, sequence uint64, payload []byte) {
-	request.Header = c.headers.Clone()
+	if len(c.headers) > 0 {
+		request.Header = c.headers.Clone()
+	} else if request.Header == nil {
+		request.Header = make(http.Header, 2)
+	}
 	switch c.dataPlacement {
 	case placementHeader:
 		c.fillHeaderPayload(request.Header, c.dataKey, payload)
@@ -325,20 +357,22 @@ func (c *config) fillPacketRequest(request *http.Request, sessionID string, sequ
 // A split write can back several POSTs. The writer owns one reference
 // until the tail is sent or discarded, and each HTTP body owns one until
 // Close, which the transport may call after RoundTrip returns.
+// packetBuffer itself is stored in packetBufferPool so Put never allocates a
+// separate slice header on the heap.
 type packetBuffer struct {
 	data []byte
 	refs atomic.Int64
 }
 
-func newPacketBuffer(data []byte) *packetBuffer {
-	buffer := &packetBuffer{data: data}
-	buffer.refs.Store(1)
-	return buffer
-}
-
 func (b *packetBuffer) release() {
+	if b == nil {
+		return
+	}
 	if b.refs.Add(-1) == 0 {
-		releasePacketBuffer(b.data)
+		if cap(b.data) > 0 && cap(b.data) <= 4*1024*1024 {
+			b.data = b.data[:0]
+			packetBufferPool.Put(b)
+		}
 	}
 }
 
@@ -406,32 +440,39 @@ func (c *config) applyResponsePadding(writer http.ResponseWriter) {
 }
 
 func (c *config) extractPacketPayload(request *http.Request, maxSize int) ([]byte, error) {
+	payload, _, err := c.extractPacketPayloadBuffer(request, maxSize)
+	return payload, err
+}
+
+func (c *config) extractPacketPayloadBuffer(request *http.Request, maxSize int) ([]byte, *packetBuffer, error) {
 	switch c.dataPlacement {
 	case placementHeader:
-		return decodeHeaderPayload(request, c.dataKey)
+		payload, err := decodeHeaderPayload(request, c.dataKey)
+		return payload, nil, err
 	case placementCookie:
-		return decodeCookiePayload(request, c.dataKey)
+		payload, err := decodeCookiePayload(request, c.dataKey)
+		return payload, nil, err
 	case placementAuto:
 		headerPayload, err := decodeHeaderPayload(request, c.dataKey)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		cookiePayload, err := decodeCookiePayload(request, c.dataKey)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		bodyPayload, err := readRequestBody(request, maxSize)
+		bodyPayload, bodyBacking, err := readRequestBody(request, maxSize)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if len(headerPayload) == 0 && len(cookiePayload) == 0 {
 			// The upload landed in the body; return the pooled read buffer as is
 			// instead of copying it into a fresh slice.
-			return bodyPayload, nil
+			return bodyPayload, bodyBacking, nil
 		}
 		payload := append(append(headerPayload, cookiePayload...), bodyPayload...)
-		releasePacketBuffer(bodyPayload)
-		return payload, nil
+		bodyBacking.release()
+		return payload, nil, nil
 	default:
 		return readRequestBody(request, maxSize)
 	}
@@ -472,52 +513,45 @@ func decodeCookiePayload(request *http.Request, key string) ([]byte, error) {
 
 // packetBufferPool recycles upload payload buffers between packet-up
 // requests. Buffers are released only after the session writer or HTTP client
-// has consumed the payload. The pool stores *[]byte so that Put does not box
-// a slice header into an interface, which would allocate on every release.
+// has consumed the payload. Storing *packetBuffer directly avoids allocating
+// a slice header on every Put.
 var packetBufferPool = sync.Pool{
 	New: func() any {
-		buffer := make([]byte, 0, 64*1024)
-		return &buffer
+		return &packetBuffer{data: make([]byte, 0, 64*1024)}
 	},
 }
 
-func acquirePacketBuffer(size int) []byte {
-	holder := packetBufferPool.Get().(*[]byte)
-	buffer := *holder
-	if cap(buffer) < size {
-		buffer = make([]byte, size)
+func acquirePacketBuffer(size int) *packetBuffer {
+	buffer := packetBufferPool.Get().(*packetBuffer)
+	if cap(buffer.data) < size {
+		buffer.data = make([]byte, size)
+	} else {
+		buffer.data = buffer.data[:size]
 	}
-	return buffer[:size]
+	buffer.refs.Store(1)
+	return buffer
 }
 
-func releasePacketBuffer(buffer []byte) {
-	if cap(buffer) == 0 || cap(buffer) > 4*1024*1024 {
-		return
-	}
-	buffer = buffer[:0]
-	packetBufferPool.Put(&buffer)
-}
-
-func readRequestBody(request *http.Request, maxSize int) ([]byte, error) {
+func readRequestBody(request *http.Request, maxSize int) ([]byte, *packetBuffer, error) {
 	if request.ContentLength > int64(maxSize) {
-		return nil, fmt.Errorf("request body exceeds xhttp limit")
+		return nil, nil, fmt.Errorf("request body exceeds xhttp limit")
 	}
 	if request.ContentLength >= 0 {
 		// A fixed-length body is read with exactly one allocation sized to the
 		// declared payload instead of io.ReadAll's doubling growth.
-		data := acquirePacketBuffer(int(request.ContentLength))
-		if _, err := io.ReadFull(request.Body, data); err != nil {
-			releasePacketBuffer(data)
-			return nil, err
+		backing := acquirePacketBuffer(int(request.ContentLength))
+		if _, err := io.ReadFull(request.Body, backing.data); err != nil {
+			backing.release()
+			return nil, nil, err
 		}
-		return data, nil
+		return backing.data, backing, nil
 	}
 	data, err := io.ReadAll(io.LimitReader(request.Body, int64(maxSize)+1))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(data) > maxSize {
-		return nil, fmt.Errorf("request body exceeds xhttp limit")
+		return nil, nil, fmt.Errorf("request body exceeds xhttp limit")
 	}
-	return data, nil
+	return data, nil, nil
 }

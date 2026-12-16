@@ -102,20 +102,27 @@ var _ adapter.DNSRule = (*DefaultDNSRule)(nil)
 
 type DefaultDNSRule struct {
 	abstractDefaultRule
-	matchResponse    bool
-	matchResponseTag string
-	race             bool
+	matchResponse     bool
+	matchResponseTag  string
+	matchResponseTags []string
+	race              bool
 }
 
 func NewDefaultDNSRule(ctx context.Context, logger log.ContextLogger, options option.DefaultDNSRule, legacyDNSMode bool) (*DefaultDNSRule, error) {
+	responseTag := options.MatchResponse.ResponseTag()
+	var responseTags []string
+	if responseTag != "" {
+		responseTags = []string{responseTag}
+	}
 	rule := &DefaultDNSRule{
 		abstractDefaultRule: abstractDefaultRule{
 			invert: options.Invert,
 			action: NewDNSRuleAction(logger, options.DNSRuleAction),
 		},
-		matchResponse:    options.MatchResponse.IsEnabled(),
-		matchResponseTag: options.MatchResponse.ResponseTag(),
-		race:             options.Race,
+		matchResponse:     options.MatchResponse.IsEnabled(),
+		matchResponseTag:  responseTag,
+		matchResponseTags: responseTags,
+		race:              options.Race,
 	}
 	if len(options.Inbound) > 0 {
 		item := NewInboundRule(options.Inbound)
@@ -439,10 +446,7 @@ func (r *DefaultDNSRule) MatchResponseTag() string {
 }
 
 func (r *DefaultDNSRule) MatchResponseTags() []string {
-	if r.matchResponseTag == "" {
-		return nil
-	}
-	return []string{r.matchResponseTag}
+	return r.matchResponseTags
 }
 
 func (r *DefaultDNSRule) MatchResponseAnonymous() bool {
@@ -462,10 +466,14 @@ func (r *DefaultDNSRule) matchForMatch(metadata *adapter.InboundContext) bool {
 		if response == nil {
 			return r.invert
 		}
-		matchMetadata := *metadata
-		matchMetadata.DNSResponse = response
-		matchMetadata.DestinationAddressMatchFromResponse = true
-		return r.abstractDefaultRule.Match(&matchMetadata)
+		prevResponse := metadata.DNSResponse
+		prevFromResponse := metadata.DestinationAddressMatchFromResponse
+		metadata.DNSResponse = response
+		metadata.DestinationAddressMatchFromResponse = true
+		matched := r.abstractDefaultRule.Match(metadata)
+		metadata.DNSResponse = prevResponse
+		metadata.DestinationAddressMatchFromResponse = prevFromResponse
+		return matched
 	}
 	return r.abstractDefaultRule.Match(metadata)
 }

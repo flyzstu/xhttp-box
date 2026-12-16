@@ -389,6 +389,12 @@ func (r *RejectedError) Unwrap() error {
 }
 
 func IsRejected(err error) bool {
+	if err == nil {
+		return false
+	}
+	if _, ok := err.(*RejectedError); ok {
+		return true
+	}
 	var rejected *RejectedError
 	return errors.As(err, &rejected)
 }
@@ -406,6 +412,12 @@ func (b *BypassedError) Unwrap() error {
 }
 
 func IsBypassed(err error) bool {
+	if err == nil {
+		return false
+	}
+	if _, ok := err.(*BypassedError); ok {
+		return true
+	}
 	var bypassed *BypassedError
 	return errors.As(err, &bypassed)
 }

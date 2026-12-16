@@ -257,7 +257,7 @@ func (c *http3StreamConn) Close() error {
 }
 
 func (c *http3StreamConn) LocalAddr() net.Addr {
-	return M.Socksaddr{}
+	return emptyAddr
 }
 
 func (c *http3StreamConn) RemoteAddr() net.Addr {
