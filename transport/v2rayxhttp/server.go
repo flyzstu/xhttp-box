@@ -406,11 +406,13 @@ func (s *serverSession) push(item packet) bool {
 			}
 		}
 		if s.buffered >= s.maxPackets {
-			if len(s.pending) >= s.maxPackets {
+			if item.sequence > s.next && len(s.pending) >= s.maxPackets {
 				return false
 			}
-			s.packetCond.Wait()
-			continue
+			if item.sequence != s.next || len(s.pending) < s.maxPackets || s.buffered > s.maxPackets {
+				s.packetCond.Wait()
+				continue
+			}
 		}
 		if item.sequence > s.next {
 			if s.pending == nil {

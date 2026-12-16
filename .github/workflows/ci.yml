@@ -92,7 +92,7 @@ jobs:
       - name: Lifecycle tests with race detection
         run: >-
           go test -race -count=1 ./transport/v2rayxhttp
-          -run '^Test(TransportLongLivedConnections|ServerSessionReordersDelayedPackets|PacketUpReordersDelayedHTTPRequests|ServerSessionExpiryReclaimsOrphan|TransportResourceCleanup)$'
+          -run '^Test(TransportLongLivedConnections|ServerSessionReordersDelayedPackets|PacketUpReordersDelayedHTTPRequests|ServerSessionExpiryReclaimsOrphan|TransportResourceCleanup|ServerSessionRejectsPendingOverflow|ServerSessionAcceptsMissingSequenceWhenPendingFull|PacketUpPendingOverflowClosesSession|ServerRequestCancellationClosesSession|WaitingResponseBodyCloseWakesRead|ClientCloseCancelsPendingStreamRequest)$'
 
       # The default (untagged) build also covers tests gated on `!with_quic`
       # and `!with_utls`; the tagged variants already run in `test`.

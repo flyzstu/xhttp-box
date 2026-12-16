@@ -332,6 +332,44 @@ func TestServerSessionRejectsPendingOverflow(t *testing.T) {
 	session.packetMu.Unlock()
 }
 
+func TestServerSessionAcceptsMissingSequenceWhenPendingFull(t *testing.T) {
+	session := newServerSession(2)
+	t.Cleanup(session.close)
+	require.True(t, session.push(packet{sequence: 2, payload: []byte("B")}))
+	require.True(t, session.push(packet{sequence: 3, payload: []byte("C")}))
+	require.False(t, session.push(packet{sequence: 4, payload: []byte("D")}))
+	require.True(t, session.push(packet{sequence: 0, payload: []byte("A")}))
+
+	firstResult := make(chan []byte, 1)
+	go func() {
+		payload := make([]byte, 1)
+		if _, err := io.ReadFull(session.reader, payload); err == nil {
+			firstResult <- payload
+		}
+	}()
+	select {
+	case payload := <-firstResult:
+		require.Equal(t, []byte("A"), payload)
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for the missing sequence to be delivered")
+	}
+
+	require.True(t, session.push(packet{sequence: 1, payload: []byte("X")}))
+	restResult := make(chan []byte, 1)
+	go func() {
+		payload := make([]byte, 3)
+		if _, err := io.ReadFull(session.reader, payload); err == nil {
+			restResult <- payload
+		}
+	}()
+	select {
+	case payload := <-restResult:
+		require.Equal(t, []byte("XBC"), payload)
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for buffered packets to drain")
+	}
+}
+
 func TestPacketUpPendingOverflowClosesSession(t *testing.T) {
 	options := option.V2RayXHTTPOptions{
 		Path:               "/xhttp",
