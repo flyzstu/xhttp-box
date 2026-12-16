@@ -145,8 +145,14 @@ func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 			return
 		}
 		session := s.session(sessionID)
-		if session == nil || !session.push(packet{sequence: seq, payload: payload}) {
+		if session == nil {
 			releasePacketBuffer(payload)
+			s.invalid(writer, request, http.StatusConflict, E.New("closed xhttp session"))
+			return
+		}
+		if !session.push(packet{sequence: seq, payload: payload}) {
+			releasePacketBuffer(payload)
+			s.closeSession(sessionID, session)
 			s.invalid(writer, request, http.StatusConflict, E.New("closed xhttp session"))
 			return
 		}
@@ -187,7 +193,13 @@ func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	response := newResponseConn(reader, writer, request.Context().Done())
 	defer response.Close()
 	if session != nil {
-		defer s.closeSession(sessionID, session)
+		stop := context.AfterFunc(request.Context(), func() {
+			s.closeSession(sessionID, session)
+		})
+		defer func() {
+			stop()
+			s.closeSession(sessionID, session)
+		}()
 	}
 	done := make(chan struct{})
 	var closeOnce sync.Once
@@ -309,7 +321,6 @@ type packet struct {
 type serverSession struct {
 	reader     *io.PipeReader
 	writer     *io.PipeWriter
-	packets    chan packet
 	closed     chan struct{}
 	maxPackets int
 	expiryMu   sync.Mutex
@@ -317,64 +328,112 @@ type serverSession struct {
 	connected  bool
 	packetOnce sync.Once
 	closeOnce  sync.Once
+
+	packetMu   sync.Mutex
+	packetCond *sync.Cond
+	pending    map[uint64][]byte
+	ready      []packet
+	next       uint64
+	buffered   int
 }
 
 func newServerSession(maxPackets int) *serverSession {
 	reader, writer := io.Pipe()
 	session := &serverSession{reader: reader, writer: writer, maxPackets: maxPackets, closed: make(chan struct{})}
+	session.packetCond = sync.NewCond(&session.packetMu)
 	return session
 }
 
 func (s *serverSession) copyPackets() {
-	var pending map[uint64][]byte
-	var next uint64
 	for {
-		select {
-		case item := <-s.packets:
-			if item.sequence < next {
-				releasePacketBuffer(item.payload)
-				continue
-			}
-			if item.sequence != next {
-				if pending == nil {
-					pending = make(map[uint64][]byte)
-				}
-				pending[item.sequence] = item.payload
-				continue
-			}
-			if _, err := s.writer.Write(item.payload); err != nil {
-				releasePacketBuffer(item.payload)
+		s.packetMu.Lock()
+		for len(s.ready) == 0 {
+			select {
+			case <-s.closed:
+				s.packetMu.Unlock()
 				return
+			default:
 			}
-			releasePacketBuffer(item.payload)
-			next++
-			for {
-				payload, ok := pending[next]
-				if !ok {
-					break
-				}
-				delete(pending, next)
-				if _, err := s.writer.Write(payload); err != nil {
-					releasePacketBuffer(payload)
-					return
-				}
-				releasePacketBuffer(payload)
-				next++
-			}
+			s.packetCond.Wait()
+		}
+		select {
 		case <-s.closed:
+			s.packetMu.Unlock()
+			return
+		default:
+		}
+		item := s.ready[0]
+		s.ready[0] = packet{}
+		s.ready = s.ready[1:]
+		if len(s.ready) == 0 {
+			s.ready = nil
+		}
+		s.packetMu.Unlock()
+		if _, err := s.writer.Write(item.payload); err != nil {
+			releasePacketBuffer(item.payload)
+			s.close()
 			return
 		}
+		releasePacketBuffer(item.payload)
+		s.packetMu.Lock()
+		if s.buffered > 0 {
+			s.buffered--
+		}
+		s.packetCond.Broadcast()
+		s.packetMu.Unlock()
 	}
 }
 
 func (s *serverSession) push(item packet) bool {
 	// Stream uploads use the pipe directly and never need a packet queue.
-	s.packetOnce.Do(func() { s.packets = make(chan packet, s.maxPackets); go s.copyPackets() })
-	select {
-	case s.packets <- item:
+	s.packetOnce.Do(func() { go s.copyPackets() })
+	s.packetMu.Lock()
+	defer s.packetMu.Unlock()
+	for {
+		select {
+		case <-s.closed:
+			return false
+		default:
+		}
+		if item.sequence < s.next {
+			releasePacketBuffer(item.payload)
+			return true
+		}
+		if item.sequence > s.next {
+			if _, loaded := s.pending[item.sequence]; loaded {
+				releasePacketBuffer(item.payload)
+				return true
+			}
+		}
+		if s.buffered >= s.maxPackets {
+			if len(s.pending) >= s.maxPackets {
+				return false
+			}
+			s.packetCond.Wait()
+			continue
+		}
+		if item.sequence > s.next {
+			if s.pending == nil {
+				s.pending = make(map[uint64][]byte)
+			}
+			s.pending[item.sequence] = item.payload
+			s.buffered++
+			return true
+		}
+		s.ready = append(s.ready, item)
+		s.buffered++
+		s.next++
+		for {
+			payload, loaded := s.pending[s.next]
+			if !loaded {
+				break
+			}
+			delete(s.pending, s.next)
+			s.ready = append(s.ready, packet{sequence: s.next, payload: payload})
+			s.next++
+		}
+		s.packetCond.Broadcast()
 		return true
-	case <-s.closed:
-		return false
 	}
 }
 
@@ -399,5 +458,23 @@ func (s *serverSession) markConnected() bool {
 }
 
 func (s *serverSession) close() {
-	s.closeOnce.Do(func() { close(s.closed); _ = s.reader.Close(); _ = s.writer.Close(); s.markConnected() })
+	s.closeOnce.Do(func() {
+		close(s.closed)
+		_ = s.reader.Close()
+		_ = s.writer.Close()
+		s.markConnected()
+		s.packetMu.Lock()
+		for sequence, payload := range s.pending {
+			releasePacketBuffer(payload)
+			delete(s.pending, sequence)
+		}
+		for index := range s.ready {
+			releasePacketBuffer(s.ready[index].payload)
+			s.ready[index] = packet{}
+		}
+		s.ready = nil
+		s.buffered = 0
+		s.packetCond.Broadcast()
+		s.packetMu.Unlock()
+	})
 }

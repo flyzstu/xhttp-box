@@ -17,6 +17,7 @@ import (
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 
 	"github.com/stretchr/testify/require"
 )
@@ -306,11 +307,205 @@ func TestServerCloseClearsSessions(t *testing.T) {
 	s, err := NewServer(t.Context(), logger.NOP(), option.V2RayXHTTPOptions{}, nil, echoHandler{})
 	require.NoError(t, err)
 	session := s.session("pending")
-	require.Nil(t, session.packets)
+	session.packetMu.Lock()
+	require.Nil(t, session.pending)
+	require.Nil(t, session.ready)
+	require.Zero(t, session.buffered)
+	session.packetMu.Unlock()
 	require.NoError(t, s.Close())
 	_, found := s.sessions.Load("pending")
 	require.False(t, found)
 	require.Nil(t, s.session("later"))
+}
+
+func TestServerSessionRejectsPendingOverflow(t *testing.T) {
+	session := newServerSession(2)
+	t.Cleanup(session.close)
+	require.True(t, session.push(packet{sequence: 2, payload: []byte("B")}))
+	require.True(t, session.push(packet{sequence: 3, payload: []byte("C")}))
+	require.False(t, session.push(packet{sequence: 4, payload: []byte("D")}))
+	session.close()
+	session.packetMu.Lock()
+	require.Empty(t, session.pending)
+	require.Nil(t, session.ready)
+	require.Zero(t, session.buffered)
+	session.packetMu.Unlock()
+}
+
+func TestPacketUpPendingOverflowClosesSession(t *testing.T) {
+	options := option.V2RayXHTTPOptions{
+		Path:               "/xhttp",
+		Mode:               "packet-up",
+		SCMaxEachPostBytes: option.V2RayXHTTPRange{From: 1024, To: 1024},
+		SCMaxBufferedPosts: 2,
+	}
+	server, err := NewServer(context.Background(), logger.NOP(), options, nil, echoHandler{})
+	require.NoError(t, err)
+	listener := newTrackingListener(t)
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() {
+		_ = server.Close()
+		_ = listener.Close()
+	})
+
+	httpClient := &http.Client{Transport: &http.Transport{}}
+	t.Cleanup(httpClient.CloseIdleConnections)
+	endpoint := "http://" + listener.Addr().String() + options.Path
+	sendPacket := func(sequence uint64, payload []byte, wantStatus int) {
+		t.Helper()
+		request, requestErr := http.NewRequest(http.MethodPost, endpoint, nil)
+		require.NoError(t, requestErr)
+		server.config.fillPacketRequest(request, "overflow", sequence, payload)
+		response, requestErr := httpClient.Do(request)
+		require.NoError(t, requestErr)
+		defer response.Body.Close()
+		require.Equal(t, wantStatus, response.StatusCode)
+	}
+
+	downloadRequest, err := http.NewRequest(http.MethodGet, endpoint, nil)
+	require.NoError(t, err)
+	server.config.fillStreamRequest(downloadRequest, "overflow")
+	downloadResponse, err := httpClient.Do(downloadRequest)
+	require.NoError(t, err)
+	defer downloadResponse.Body.Close()
+	require.Equal(t, http.StatusOK, downloadResponse.StatusCode)
+
+	sendPacket(1, []byte("B"), http.StatusOK)
+	sendPacket(2, []byte("C"), http.StatusOK)
+	sendPacket(3, []byte("D"), http.StatusConflict)
+	waitForLifecycle(t, time.Second, func() bool {
+		_, loaded := server.sessions.Load("overflow")
+		return !loaded
+	})
+}
+
+type blockingReadHandler struct {
+	started chan struct{}
+	exited  chan struct{}
+}
+
+func (h *blockingReadHandler) NewConnectionEx(_ context.Context, conn net.Conn, _ M.Socksaddr, _ M.Socksaddr, _ N.CloseHandlerFunc) {
+	close(h.started)
+	var buffer [1]byte
+	_, _ = conn.Read(buffer[:])
+	_ = conn.Close()
+	close(h.exited)
+}
+
+func TestServerRequestCancellationClosesSession(t *testing.T) {
+	handler := &blockingReadHandler{started: make(chan struct{}), exited: make(chan struct{})}
+	server, err := NewServer(context.Background(), logger.NOP(), option.V2RayXHTTPOptions{Path: "/xhttp", Mode: "packet-up"}, nil, handler)
+	require.NoError(t, err)
+	listener := newTrackingListener(t)
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() {
+		_ = server.Close()
+		_ = listener.Close()
+	})
+
+	httpClient := &http.Client{Transport: &http.Transport{}}
+	t.Cleanup(httpClient.CloseIdleConnections)
+	endpoint := "http://" + listener.Addr().String() + "/xhttp"
+	requestCtx, cancelRequest := context.WithCancel(context.Background())
+	defer cancelRequest()
+	request, err := http.NewRequestWithContext(requestCtx, http.MethodGet, endpoint, nil)
+	require.NoError(t, err)
+	server.config.fillStreamRequest(request, "stuck")
+	response, err := httpClient.Do(request)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, response.StatusCode)
+	select {
+	case <-handler.started:
+	case <-time.After(time.Second):
+		t.Fatal("handler did not start")
+	}
+	cancelRequest()
+	_ = response.Body.Close()
+	select {
+	case <-handler.exited:
+	case <-time.After(time.Second):
+		t.Fatal("request cancellation did not unblock handler")
+	}
+	waitForLifecycle(t, time.Second, func() bool {
+		_, loaded := server.sessions.Load("stuck")
+		return !loaded
+	})
+}
+
+func TestWaitingResponseBodyCloseWakesRead(t *testing.T) {
+	cancelDone := make(chan struct{})
+	body := newWaitingResponseBody(func() { close(cancelDone) })
+	readError := make(chan error, 1)
+	go func() {
+		var buffer [1]byte
+		_, err := body.Read(buffer[:])
+		readError <- err
+	}()
+	require.NoError(t, body.Close())
+	select {
+	case <-cancelDone:
+	case <-time.After(time.Second):
+		t.Fatal("Close did not cancel the request context")
+	}
+	select {
+	case err := <-readError:
+		require.ErrorIs(t, err, net.ErrClosed)
+	case <-time.After(time.Second):
+		t.Fatal("Close did not wake blocked Read")
+	}
+}
+
+func TestClientCloseCancelsPendingStreamRequest(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+	requestSeen := make(chan struct{})
+	connectionClosed := make(chan struct{})
+	go func() {
+		conn, acceptErr := listener.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer conn.Close()
+		var buffer [4096]byte
+		if _, readErr := conn.Read(buffer[:]); readErr != nil {
+			return
+		}
+		close(requestSeen)
+		_, _ = io.Copy(io.Discard, conn)
+		close(connectionClosed)
+	}()
+
+	dialer, err := dialer.NewDefault(context.Background(), option.DialerOptions{})
+	require.NoError(t, err)
+	client, err := NewClient(context.Background(), dialer, M.SocksaddrFromNet(listener.Addr()), option.V2RayXHTTPOptions{Path: "/xhttp", Mode: "stream-one"}, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	connection, err := client.DialContext(context.Background())
+	require.NoError(t, err)
+	select {
+	case <-requestSeen:
+	case <-time.After(time.Second):
+		t.Fatal("server did not receive the stream request")
+	}
+	readError := make(chan error, 1)
+	go func() {
+		var buffer [1]byte
+		_, err := connection.Read(buffer[:])
+		readError <- err
+	}()
+	require.NoError(t, connection.Close())
+	select {
+	case err := <-readError:
+		require.Error(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("Close did not unblock Read")
+	}
+	select {
+	case <-connectionClosed:
+	case <-time.After(time.Second):
+		t.Fatal("Close did not cancel the pending HTTP request")
+	}
 }
 
 func TestPacketWriterSplitsLargeWrites(t *testing.T) {

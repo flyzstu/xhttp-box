@@ -174,20 +174,25 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 	if mode != "stream-one" {
 		sessionID = c.upload.config.newSessionID()
 	}
+	streamCtx, cancelStream := context.WithCancel(context.WithoutCancel(ctx))
+	cancelConnection := func() {
+		cancel()
+		cancelStream()
+	}
 	if mode == "stream-one" {
 		reader, writer := io.Pipe()
-		response, err := c.upload.openStream(ctx, uploadClient.transport, http.MethodPost, sessionID, reader)
+		response, err := c.upload.openStream(ctx, streamCtx, uploadClient.transport, http.MethodPost, sessionID, reader)
 		if err != nil {
-			cancel()
+			cancelConnection()
 			_ = writer.Close()
 			closeXMuxClients()
 			return nil, err
 		}
-		return &splitConn{reader: response.Body, writer: writer, cancel: cancel, onClose: closeXMuxClients}, nil
+		return &splitConn{reader: response.Body, writer: writer, cancel: cancelConnection, onClose: closeXMuxClients}, nil
 	}
-	response, err := downloadTarget.openStream(ctx, downloadClient.transport, http.MethodGet, sessionID, nil)
+	response, err := downloadTarget.openStream(ctx, streamCtx, downloadClient.transport, http.MethodGet, sessionID, nil)
 	if err != nil {
-		cancel()
+		cancelConnection()
 		closeXMuxClients()
 		return nil, err
 	}
@@ -197,7 +202,7 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 			// Xray keeps the paired stream-up request on the same selected
 			// client even if this consumes its final request budget.
 			c.upload.xmux.consumeRequest(uploadClient)
-			response, err := c.upload.openStream(ctx, uploadClient.transport, c.upload.config.uplinkMethod, sessionID, reader)
+			response, err := c.upload.openStream(streamCtx, streamCtx, uploadClient.transport, c.upload.config.uplinkMethod, sessionID, reader)
 			if err != nil {
 				_ = reader.CloseWithError(err)
 				return
@@ -208,10 +213,10 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 				_ = reader.CloseWithError(err)
 			}
 		}()
-		return &splitConn{reader: response.Body, writer: writer, cancel: cancel, onClose: closeXMuxClients}, nil
+		return &splitConn{reader: response.Body, writer: writer, cancel: cancelConnection, onClose: closeXMuxClients}, nil
 	}
 	writer := newPacketWriter(ctx, c.upload, uploadClient, sessionID)
-	return &splitConn{reader: response.Body, writer: writer, cancel: cancel, onClose: closeXMuxClients}, nil
+	return &splitConn{reader: response.Body, writer: writer, cancel: cancelConnection, onClose: closeXMuxClients}, nil
 }
 
 func resolvedMode(mode string, reality, downloadSettings bool) string {
@@ -227,16 +232,22 @@ func resolvedMode(mode string, reality, downloadSettings bool) string {
 	return "packet-up"
 }
 
-func (c *clientTarget) openStream(ctx context.Context, transport http.RoundTripper, method, sessionID string, body io.Reader) (*http.Response, error) {
+func (c *clientTarget) openStream(waitCtx, requestParent context.Context, transport http.RoundTripper, method, sessionID string, body io.Reader) (*http.Response, error) {
+	if err := waitCtx.Err(); err != nil {
+		return nil, err
+	}
 	// The logical connection can outlive the routing context that initiated
-	// DialContext. Xray deliberately detaches its streaming HTTP request here;
-	// the pipe/response bodies still provide the transport close signal.
-	request, err := http.NewRequestWithContext(context.WithoutCancel(ctx), method, c.requestURL, body)
+	// DialContext. The request uses a connection-owned context, while waitCtx
+	// only bounds connection establishment; closing the response cancels the
+	// request.
+	requestCtx, cancelRequest := context.WithCancel(requestParent)
+	request, err := http.NewRequestWithContext(requestCtx, method, c.requestURL, body)
 	if err != nil {
+		cancelRequest()
 		return nil, err
 	}
 	c.config.fillStreamRequest(request, sessionID)
-	reader := newWaitingResponseBody()
+	reader := newWaitingResponseBody(cancelRequest)
 	gotConnection := make(chan struct{})
 	var gotConnectionOnce sync.Once
 	notifyConnection := func() { gotConnectionOnce.Do(func() { close(gotConnection) }) }
@@ -262,28 +273,34 @@ func (c *clientTarget) openStream(ctx context.Context, transport http.RoundTripp
 	select {
 	case <-gotConnection:
 		return &http.Response{StatusCode: http.StatusOK, Body: reader}, nil
-	case <-ctx.Done():
+	case <-waitCtx.Done():
 		_ = reader.Close()
-		return nil, ctx.Err()
+		return nil, waitCtx.Err()
 	}
 }
 
 type waitingResponseBody struct {
 	ready  chan struct{}
+	done   chan struct{}
 	access sync.Mutex
 	body   io.ReadCloser
 	err    error
 	closed bool
+	cancel context.CancelFunc
 }
 
-func newWaitingResponseBody() *waitingResponseBody {
-	return &waitingResponseBody{ready: make(chan struct{})}
+func newWaitingResponseBody(cancel context.CancelFunc) *waitingResponseBody {
+	return &waitingResponseBody{ready: make(chan struct{}), done: make(chan struct{}), cancel: cancel}
 }
 
 func (r *waitingResponseBody) set(body io.ReadCloser, err error) {
 	r.access.Lock()
-	if r.closed && body != nil {
-		_ = body.Close()
+	if r.closed {
+		r.access.Unlock()
+		if body != nil {
+			_ = body.Close()
+		}
+		return
 	}
 	r.body, r.err = body, err
 	close(r.ready)
@@ -291,8 +308,16 @@ func (r *waitingResponseBody) set(body io.ReadCloser, err error) {
 }
 
 func (r *waitingResponseBody) Read(buffer []byte) (int, error) {
-	<-r.ready
+	select {
+	case <-r.ready:
+	case <-r.done:
+		return 0, net.ErrClosed
+	}
 	r.access.Lock()
+	if r.closed {
+		r.access.Unlock()
+		return 0, net.ErrClosed
+	}
 	body, err := r.body, r.err
 	r.access.Unlock()
 	if err != nil {
@@ -306,9 +331,18 @@ func (r *waitingResponseBody) Read(buffer []byte) (int, error) {
 
 func (r *waitingResponseBody) Close() error {
 	r.access.Lock()
+	if r.closed {
+		r.access.Unlock()
+		return nil
+	}
 	r.closed = true
+	close(r.done)
 	body := r.body
+	r.body = nil
 	r.access.Unlock()
+	if r.cancel != nil {
+		r.cancel()
+	}
 	if body != nil {
 		return body.Close()
 	}
