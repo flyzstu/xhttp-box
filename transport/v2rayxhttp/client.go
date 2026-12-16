@@ -197,11 +197,11 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 		return nil, err
 	}
 	if mode == "stream-up" {
+		// Xray keeps the paired stream-up request on the same selected
+		// client even if this consumes its final request budget.
+		c.upload.xmux.consumeRequest(uploadClient)
 		reader, writer := io.Pipe()
 		go func() {
-			// Xray keeps the paired stream-up request on the same selected
-			// client even if this consumes its final request budget.
-			c.upload.xmux.consumeRequest(uploadClient)
 			response, err := c.upload.openStream(streamCtx, streamCtx, uploadClient.transport, c.upload.config.uplinkMethod, sessionID, reader)
 			if err != nil {
 				_ = reader.CloseWithError(err)
@@ -215,7 +215,7 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 		}()
 		return &splitConn{reader: response.Body, writer: writer, cancel: cancelConnection, onClose: closeXMuxClients}, nil
 	}
-	writer := newPacketWriter(ctx, c.upload, uploadClient, sessionID)
+	writer := newPacketWriter(streamCtx, c.upload, uploadClient, sessionID)
 	return &splitConn{reader: response.Body, writer: writer, cancel: cancelConnection, onClose: closeXMuxClients}, nil
 }
 
@@ -349,12 +349,16 @@ func (r *waitingResponseBody) Close() error {
 	return nil
 }
 
-func (c *clientTarget) sendPacket(ctx context.Context, transport http.RoundTripper, sessionID string, sequence uint64, payload, scratch []byte) error {
+func (c *clientTarget) sendPacket(ctx context.Context, transport http.RoundTripper, sessionID string, sequence uint64, backing *packetBuffer, payload, scratch []byte) error {
 	request, err := http.NewRequestWithContext(ctx, c.config.uplinkMethod, c.requestURL, nil)
 	if err != nil {
 		return err
 	}
 	c.config.fillPacketRequest(request, sessionID, sequence, payload)
+	if body, ok := request.Body.(*payloadBody); ok && backing != nil {
+		backing.refs.Add(1)
+		body.backing = backing
+	}
 	response, err := transport.RoundTrip(request)
 	if err != nil {
 		return err
@@ -452,10 +456,11 @@ func (w *packetWriter) run() {
 	w.err = net.ErrClosed
 	defer close(w.done)
 	var timer *time.Timer
-	var remainder, backing []byte
+	var remainder []byte
+	var backing *packetBuffer
 	defer func() {
 		if backing != nil {
-			releasePacketBuffer(backing)
+			backing.release()
 		}
 	}()
 	for {
@@ -476,7 +481,7 @@ func (w *packetWriter) run() {
 		limit := w.target.config.scMaxPost.random()
 		payload := first
 		if backing == nil {
-			backing = first
+			backing = newPacketBuffer(first)
 		}
 		// Coalesce already queued writes into the same post. A single write is
 		// sent in place, so the common path copies the payload only once in
@@ -487,8 +492,8 @@ func (w *packetWriter) run() {
 				if len(next) > cap(payload)-len(payload) {
 					grown := acquirePacketBuffer(max(2*len(payload), len(payload)+len(next)))
 					copy(grown, payload)
-					releasePacketBuffer(backing)
-					backing = grown
+					backing.release()
+					backing = newPacketBuffer(grown)
 					payload = grown[:len(payload)]
 				}
 				payload = append(payload, next...)
@@ -519,9 +524,9 @@ func (w *packetWriter) run() {
 				timer.Reset(interval)
 			}
 		}
-		err := w.target.sendPacket(w.ctx, w.xmuxClient.transport, w.sessionID, sequence, payload, w.scratch[:])
+		err := w.target.sendPacket(w.ctx, w.xmuxClient.transport, w.sessionID, sequence, backing, payload, w.scratch[:])
 		if remainder == nil {
-			releasePacketBuffer(backing)
+			backing.release()
 			backing = nil
 		}
 		if err != nil {

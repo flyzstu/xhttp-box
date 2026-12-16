@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 func (c *config) applyMetadata(request *http.Request, sessionID, sequence string) {
@@ -321,12 +322,36 @@ func (c *config) fillPacketRequest(request *http.Request, sessionID string, sequ
 	c.applyMetadata(request, sessionID, strconv.FormatUint(sequence, 10))
 }
 
+// A split write can back several POSTs. The writer owns one reference
+// until the tail is sent or discarded, and each HTTP body owns one until
+// Close, which the transport may call after RoundTrip returns.
+type packetBuffer struct {
+	data []byte
+	refs atomic.Int64
+}
+
+func newPacketBuffer(data []byte) *packetBuffer {
+	buffer := &packetBuffer{data: data}
+	buffer.refs.Store(1)
+	return buffer
+}
+
+func (b *packetBuffer) release() {
+	if b.refs.Add(-1) == 0 {
+		releasePacketBuffer(b.data)
+	}
+}
+
 type payloadBody struct {
+	mu      sync.Mutex
+	backing *packetBuffer
 	payload []byte
 	offset  int
 }
 
 func (b *payloadBody) Read(buffer []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if b.offset >= len(b.payload) {
 		return 0, io.EOF
 	}
@@ -335,7 +360,16 @@ func (b *payloadBody) Read(buffer []byte) (int, error) {
 	return n, nil
 }
 
-func (b *payloadBody) Close() error { return nil }
+func (b *payloadBody) Close() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.payload = nil
+	if b.backing != nil {
+		b.backing.release()
+		b.backing = nil
+	}
+	return nil
+}
 
 func (c *config) fillHeaderPayload(header http.Header, key string, payload []byte) {
 	for index, chunk := range c.splitEncodedPayload(payload) {

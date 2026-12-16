@@ -147,6 +147,17 @@ type V2RayXHTTPDownloadSettings struct {
 	V2RayXHTTPOptions
 }
 
+func (V2RayXHTTPDownloadSettings) DescribeSchema(builder schema.Builder) (*schema.Node, error) {
+	return builder.Define("V2RayXHTTPDownloadSettings", func() (*schema.Node, error) {
+		node := schema.StrictObject()
+		if err := builder.FlattenStruct(node, reflect.TypeFor[V2RayXHTTPDownloadSettings]()); err != nil {
+			return nil, err
+		}
+		node.Properties.Remove("download_settings")
+		return node, nil
+	})
+}
+
 // V2RayXHTTPOptions intentionally follows Xray's XHTTP wire configuration.
 // Field names use sing-box's snake_case JSON convention.
 type V2RayXHTTPOptions struct {

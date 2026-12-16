@@ -84,6 +84,12 @@ func (s *Server) ServePacket(listener net.PacketConn) error {
 		TLSConfig:  stdTLSConfig,
 		QUICConfig: newHTTP3QUICConfig(s.config.quic),
 	}
+	s.packetServerMu.Lock()
+	if s.closed.Load() {
+		s.packetServerMu.Unlock()
+		return http.ErrServerClosed
+	}
 	s.packetServer = server
+	s.packetServerMu.Unlock()
 	return server.Serve(listener)
 }

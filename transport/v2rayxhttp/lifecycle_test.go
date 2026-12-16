@@ -1,11 +1,13 @@
 package v2rayxhttp
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -49,7 +51,7 @@ func TestServerSessionReordersDelayedPackets(t *testing.T) {
 
 	// The second packet arrives first. It must not be exposed until the missing
 	// first packet arrives, then both packets must be delivered in sequence.
-	require.True(t, session.push(packet{sequence: 1, payload: []byte("B")}))
+	require.Equal(t, pushAccepted, session.push(context.Background(), packet{sequence: 1, payload: []byte("B")}))
 	readResult := make(chan []byte, 1)
 	readError := make(chan error, 1)
 	go func() {
@@ -70,7 +72,7 @@ func TestServerSessionReordersDelayedPackets(t *testing.T) {
 	case <-time.After(75 * time.Millisecond):
 	}
 
-	require.True(t, session.push(packet{sequence: 0, payload: []byte("A")}))
+	require.Equal(t, pushAccepted, session.push(context.Background(), packet{sequence: 0, payload: []byte("A")}))
 	select {
 	case payload := <-readResult:
 		require.Equal(t, []byte("AB"), payload)
@@ -308,10 +310,11 @@ func TestServerCloseClearsSessions(t *testing.T) {
 	require.NoError(t, err)
 	session := s.session("pending")
 	session.packetMu.Lock()
-	require.Nil(t, session.pending)
-	require.Nil(t, session.ready)
-	require.Zero(t, session.buffered)
+	pending, ready, buffered := session.pending, session.ready, session.buffered
 	session.packetMu.Unlock()
+	require.Nil(t, pending)
+	require.Nil(t, ready)
+	require.Zero(t, buffered)
 	require.NoError(t, s.Close())
 	_, found := s.sessions.Load("pending")
 	require.False(t, found)
@@ -321,24 +324,24 @@ func TestServerCloseClearsSessions(t *testing.T) {
 func TestServerSessionRejectsPendingOverflow(t *testing.T) {
 	session := newServerSession(2)
 	t.Cleanup(session.close)
-	require.True(t, session.push(packet{sequence: 2, payload: []byte("B")}))
-	require.True(t, session.push(packet{sequence: 3, payload: []byte("C")}))
-	require.False(t, session.push(packet{sequence: 4, payload: []byte("D")}))
+	require.Equal(t, pushAccepted, session.push(context.Background(), packet{sequence: 2, payload: []byte("B")}))
+	require.Equal(t, pushAccepted, session.push(context.Background(), packet{sequence: 3, payload: []byte("C")}))
+	require.Equal(t, pushClosed, session.push(context.Background(), packet{sequence: 4, payload: []byte("D")}))
 	session.close()
 	session.packetMu.Lock()
+	defer session.packetMu.Unlock()
 	require.Empty(t, session.pending)
 	require.Nil(t, session.ready)
 	require.Zero(t, session.buffered)
-	session.packetMu.Unlock()
 }
 
 func TestServerSessionAcceptsMissingSequenceWhenPendingFull(t *testing.T) {
 	session := newServerSession(2)
 	t.Cleanup(session.close)
-	require.True(t, session.push(packet{sequence: 2, payload: []byte("B")}))
-	require.True(t, session.push(packet{sequence: 3, payload: []byte("C")}))
-	require.False(t, session.push(packet{sequence: 4, payload: []byte("D")}))
-	require.True(t, session.push(packet{sequence: 0, payload: []byte("A")}))
+	require.Equal(t, pushAccepted, session.push(context.Background(), packet{sequence: 2, payload: []byte("B")}))
+	require.Equal(t, pushAccepted, session.push(context.Background(), packet{sequence: 3, payload: []byte("C")}))
+	require.Equal(t, pushClosed, session.push(context.Background(), packet{sequence: 4, payload: []byte("D")}))
+	require.Equal(t, pushAccepted, session.push(context.Background(), packet{sequence: 0, payload: []byte("A")}))
 
 	firstResult := make(chan []byte, 1)
 	go func() {
@@ -354,7 +357,7 @@ func TestServerSessionAcceptsMissingSequenceWhenPendingFull(t *testing.T) {
 		t.Fatal("timed out waiting for the missing sequence to be delivered")
 	}
 
-	require.True(t, session.push(packet{sequence: 1, payload: []byte("X")}))
+	require.Equal(t, pushAccepted, session.push(context.Background(), packet{sequence: 1, payload: []byte("X")}))
 	restResult := make(chan []byte, 1)
 	go func() {
 		payload := make([]byte, 3)
@@ -368,6 +371,46 @@ func TestServerSessionAcceptsMissingSequenceWhenPendingFull(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for buffered packets to drain")
 	}
+}
+
+func TestServerSessionPushRespectsContextCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		session := newServerSession(2)
+		defer session.close()
+		// Sequence 0 enters in-flight pipe write (blocked because nothing reads yet),
+		// and sequence 2 fills the remaining buffer slot in pending.
+		require.Equal(t, pushAccepted, session.push(context.Background(), packet{sequence: 0, payload: []byte("A")}))
+		require.Equal(t, pushAccepted, session.push(context.Background(), packet{sequence: 2, payload: []byte("C")}))
+
+		pushCtx, cancelPush := context.WithCancel(context.Background())
+		result := make(chan pushResult, 1)
+		go func() {
+			result <- session.push(pushCtx, packet{sequence: 3, payload: []byte("D")})
+		}()
+		synctest.Wait()
+		require.Empty(t, result)
+		cancelPush()
+		synctest.Wait()
+		require.Len(t, result, 1)
+		require.Equal(t, pushCanceled, <-result)
+		// The canceled POST must not tear down the healthy session.
+		select {
+		case <-session.closed:
+			t.Fatal("canceled push unexpectedly closed session")
+		default:
+		}
+
+		first := make([]byte, 1)
+		_, err := io.ReadFull(session.reader, first)
+		require.NoError(t, err)
+		require.Equal(t, []byte("A"), first)
+
+		require.Equal(t, pushAccepted, session.push(context.Background(), packet{sequence: 1, payload: []byte("B")}))
+		rest := make([]byte, 2)
+		_, err = io.ReadFull(session.reader, rest)
+		require.NoError(t, err)
+		require.Equal(t, []byte("BC"), rest)
+	})
 }
 
 func TestPacketUpPendingOverflowClosesSession(t *testing.T) {
@@ -471,26 +514,27 @@ func TestServerRequestCancellationClosesSession(t *testing.T) {
 }
 
 func TestWaitingResponseBodyCloseWakesRead(t *testing.T) {
-	cancelDone := make(chan struct{})
-	body := newWaitingResponseBody(func() { close(cancelDone) })
-	readError := make(chan error, 1)
-	go func() {
-		var buffer [1]byte
-		_, err := body.Read(buffer[:])
-		readError <- err
-	}()
-	require.NoError(t, body.Close())
-	select {
-	case <-cancelDone:
-	case <-time.After(time.Second):
-		t.Fatal("Close did not cancel the request context")
-	}
-	select {
-	case err := <-readError:
-		require.ErrorIs(t, err, net.ErrClosed)
-	case <-time.After(time.Second):
-		t.Fatal("Close did not wake blocked Read")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		cancelDone := make(chan struct{})
+		body := newWaitingResponseBody(func() { close(cancelDone) })
+		readError := make(chan error, 1)
+		go func() {
+			var buffer [1]byte
+			_, err := body.Read(buffer[:])
+			readError <- err
+		}()
+		synctest.Wait()
+		require.Empty(t, readError)
+		require.NoError(t, body.Close())
+		synctest.Wait()
+		select {
+		case <-cancelDone:
+		default:
+			t.Fatal("Close did not cancel the request context")
+		}
+		require.Len(t, readError, 1)
+		require.ErrorIs(t, <-readError, net.ErrClosed)
+	})
 }
 
 func TestClientCloseCancelsPendingStreamRequest(t *testing.T) {
@@ -544,6 +588,94 @@ func TestClientCloseCancelsPendingStreamRequest(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("Close did not cancel the pending HTTP request")
 	}
+}
+
+func TestClientDialContextCancellationDoesNotKillEstablishedConn(t *testing.T) {
+	for _, mode := range []string{"stream-one", "stream-up", "packet-up"} {
+		t.Run(mode, func(t *testing.T) {
+			client, _ := newLifecycleTransport(t, mode, nil)
+			dialCtx, cancelDial := context.WithCancel(context.Background())
+			connection, err := client.DialContext(dialCtx)
+			require.NoError(t, err)
+			defer connection.Close()
+
+			// Canceling the temporary dial/routing context after DialContext
+			// succeeds must not tear down the established logical connection.
+			cancelDial()
+
+			for index := range 4 {
+				payload := bytes.Repeat([]byte{byte('a' + index)}, 512)
+				_, err = connection.Write(payload)
+				require.NoError(t, err)
+				response := make([]byte, len(payload))
+				_, err = io.ReadFull(connection, response)
+				require.NoError(t, err)
+				require.Equal(t, payload, response)
+			}
+		})
+	}
+}
+
+type blockingDialRoundTripper struct {
+	started  chan struct{}
+	canceled chan struct{}
+}
+
+func (b *blockingDialRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
+	close(b.started)
+	<-r.Context().Done()
+	close(b.canceled)
+	return nil, r.Context().Err()
+}
+
+func TestClientDialContextCancelBeforeGotConnReleasesXMUX(t *testing.T) {
+	tr := &blockingDialRoundTripper{
+		started:  make(chan struct{}),
+		canceled: make(chan struct{}),
+	}
+	cfg, err := newConfig(option.V2RayXHTTPOptions{Path: "/xhttp", Mode: "stream-one"})
+	require.NoError(t, err)
+	xmux := newXMuxManager(xmuxConfig{}, func() http.RoundTripper { return tr })
+	client := &Client{
+		ctx: context.Background(),
+		upload: &clientTarget{
+			config:     cfg,
+			xmux:       xmux,
+			requestURL: "http://localhost/xhttp",
+		},
+	}
+	defer client.Close()
+
+	dialCtx, cancelDial := context.WithCancel(context.Background())
+	dialResult := make(chan error, 1)
+	go func() {
+		conn, dialErr := client.DialContext(dialCtx)
+		if conn != nil {
+			_ = conn.Close()
+		}
+		dialResult <- dialErr
+	}()
+	select {
+	case <-tr.started:
+	case <-time.After(time.Second):
+		t.Fatal("RoundTrip did not start")
+	}
+	cancelDial()
+	select {
+	case dialErr := <-dialResult:
+		require.ErrorIs(t, dialErr, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("DialContext did not return after context cancellation")
+	}
+	select {
+	case <-tr.canceled:
+	case <-time.After(time.Second):
+		t.Fatal("RoundTrip was not canceled when DialContext was canceled")
+	}
+	xmux.access.Lock()
+	defer xmux.access.Unlock()
+	require.Len(t, xmux.clients, 1)
+	require.Zero(t, xmux.clients[0].running)
 }
 
 func TestPacketWriterSplitsLargeWrites(t *testing.T) {
@@ -613,5 +745,173 @@ func TestPacketWriterPacesByResponseTimeWhenUploadExceedsInterval(t *testing.T) 
 		require.NoError(t, err)
 		first, second := <-tr.starts, <-tr.starts
 		require.Equal(t, 50*time.Millisecond, second.Sub(first))
+	})
+}
+
+func TestPacketUpBoundsConcurrentPostsBeforeBodyRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const capacity = 2
+		server, err := NewServer(t.Context(), logger.NOP(), option.V2RayXHTTPOptions{
+			Mode: "packet-up", SCMaxBufferedPosts: capacity,
+		}, nil, echoHandler{})
+		require.NoError(t, err)
+		defer server.Close()
+		session := server.session("slow")
+		session.markConnected()
+		// Leave A in the pipe and C in pending, with no consumer yet.
+		require.Equal(t, pushAccepted, session.push(t.Context(), packet{sequence: 0, payload: []byte("A")}))
+		require.Equal(t, pushAccepted, session.push(t.Context(), packet{sequence: 2, payload: []byte("C")}))
+		synctest.Wait()
+
+		post := func(ctx context.Context, seq uint64, results chan<- int) *bytes.Reader {
+			request := httptest.NewRequestWithContext(ctx, http.MethodPost, "http://localhost/", nil)
+			server.config.fillPacketRequest(request, "slow", seq, []byte("B"))
+			reader := bytes.NewReader([]byte("B"))
+			request.Body = io.NopCloser(reader)
+			go func() {
+				response := httptest.NewRecorder()
+				server.ServeHTTP(response, request)
+				results <- response.Code
+			}()
+			return reader
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		const total = 32
+		results := make(chan int, total)
+		var bodies [total]*bytes.Reader
+		for i := range bodies {
+			bodies[i] = post(ctx, uint64(i+3), results)
+		}
+		synctest.Wait()
+		require.Len(t, results, total-capacity)
+		for range total - capacity {
+			require.Equal(t, http.StatusTooManyRequests, <-results)
+		}
+		var consumed int
+		for _, body := range bodies {
+			consumed += 1 - body.Len()
+		}
+		require.Equal(t, capacity, consumed)
+
+		// A retransmission is already acknowledged. The missing packet must
+		// get through even with every ordinary admission slot occupied.
+		duplicates := make(chan int, 2)
+		post(t.Context(), 0, duplicates)
+		post(t.Context(), 2, duplicates)
+		missing := make(chan int, 1)
+		gapBody := post(t.Context(), 1, missing)
+		synctest.Wait()
+		require.Len(t, duplicates, 2)
+		require.Equal(t, http.StatusOK, <-duplicates)
+		require.Equal(t, http.StatusOK, <-duplicates)
+		require.Zero(t, gapBody.Len())
+		require.Empty(t, missing)
+		extra := post(t.Context(), 1, results)
+		synctest.Wait()
+		require.Len(t, results, 1)
+		require.Equal(t, http.StatusTooManyRequests, <-results)
+		require.Equal(t, 1, extra.Len())
+
+		cancel()
+		synctest.Wait()
+		require.Len(t, results, capacity)
+		require.Same(t, session, server.session("slow"))
+		var data [3]byte
+		_, err = io.ReadFull(session.reader, data[:])
+		require.NoError(t, err)
+		require.Equal(t, "ABC", string(data[:]))
+		require.Equal(t, http.StatusOK, <-missing)
+		synctest.Wait()
+		require.Zero(t, session.admitted)
+	})
+}
+
+func TestPacketUpRejectsExcessPostWithoutWaitingForBody(t *testing.T) {
+	server, err := NewServer(t.Context(), logger.NOP(), option.V2RayXHTTPOptions{
+		Mode: "packet-up", SCMaxBufferedPosts: 1,
+	}, nil, echoHandler{})
+	require.NoError(t, err)
+	defer server.Close()
+
+	// Hold the ordinary admission slot in ReadFull with a partial upload.
+	first := httptest.NewRequest(http.MethodPost, "http://localhost/", nil)
+	server.config.fillPacketRequest(first, "slow", 1, []byte("AB"))
+	reader, writer := io.Pipe()
+	first.Body = reader
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer reader.Close()
+		server.ServeHTTP(httptest.NewRecorder(), first)
+	}()
+	defer func() {
+		_ = writer.Close()
+		<-done
+	}()
+	_, err = writer.Write([]byte("A"))
+	require.NoError(t, err)
+
+	listener := newTrackingListener(t)
+	go func() { _ = server.Serve(listener) }()
+	conn, err := net.Dial("tcp", listener.Addr().String())
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, conn.SetDeadline(time.Now().Add(2*time.Second)))
+	// Send only the headers. HTTP/1.1 normally drains small bodies before
+	// flushing the response, which would stall the rejection indefinitely.
+	_, err = io.WriteString(conn, "POST /slow/2 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nReferer: "+first.Header.Get("Referer")+"\r\n\r\n")
+	require.NoError(t, err)
+	response, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	require.NoError(t, err)
+	defer response.Body.Close()
+	require.Equal(t, http.StatusTooManyRequests, response.StatusCode)
+}
+
+type deferredUpload struct{ bodies chan io.ReadCloser }
+
+func (tr deferredUpload) RoundTrip(r *http.Request) (*http.Response, error) {
+	tr.bodies <- r.Body
+	return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+}
+
+func TestPacketWriterRetainsAsynchronousRequestBodies(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tr := deferredUpload{make(chan io.ReadCloser, 3)}
+		m := newXMuxManager(xmuxConfig{}, func() http.RoundTripper { return tr })
+		defer m.Close()
+		cfg, err := newConfig(option.V2RayXHTTPOptions{Mode: "packet-up", SCMaxEachPostBytes: option.V2RayXHTTPRange{From: 4, To: 4}})
+		require.NoError(t, err)
+		target := &clientTarget{config: cfg, xmux: m, requestURL: "http://localhost/"}
+		w := newPacketWriter(t.Context(), target, m.acquireConnection(), "id")
+		defer w.Close()
+		_, err = w.Write([]byte("abcdefgh"))
+		require.NoError(t, err)
+		first, second := <-tr.bodies, <-tr.bodies
+		synctest.Wait()
+		// Both RoundTrips have returned. A new write must not reuse their storage.
+		_, err = w.Write([]byte("WXYZ"))
+		require.NoError(t, err)
+		third := <-tr.bodies
+		require.NoError(t, w.Close())
+		<-w.done
+
+		backing := first.(*payloadBody).backing
+		require.NotNil(t, backing)
+		require.Same(t, backing, second.(*payloadBody).backing)
+		require.EqualValues(t, 2, backing.refs.Load())
+		consume := func(body io.ReadCloser, want string) {
+			t.Helper()
+			data, readErr := io.ReadAll(body)
+			require.NoError(t, readErr)
+			require.Equal(t, want, string(data))
+			require.NoError(t, body.Close())
+			require.NoError(t, body.Close())
+		}
+		consume(second, "efgh")
+		require.EqualValues(t, 1, backing.refs.Load())
+		consume(third, "WXYZ")
+		consume(first, "abcd")
+		require.Zero(t, backing.refs.Load())
 	})
 }

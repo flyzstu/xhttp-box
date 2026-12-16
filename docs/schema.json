@@ -18220,9 +18220,6 @@
         },
         "xmux": {
           "$ref": "#/$defs/V2RayXHTTPXmuxOptions"
-        },
-        "download_settings": {
-          "$ref": "#/$defs/V2RayXHTTPDownloadSettings"
         }
       },
       "additionalProperties": false

@@ -30,15 +30,16 @@ import (
 var _ adapter.V2RayServerTransport = (*Server)(nil)
 
 type Server struct {
-	ctx          context.Context
-	logger       logger.ContextLogger
-	tlsConfig    tls.ServerConfig
-	handler      adapter.V2RayServerTransportHandler
-	config       *config
-	httpServer   *http.Server
-	packetServer io.Closer
-	sessions     sync.Map
-	closed       atomic.Bool
+	ctx            context.Context
+	logger         logger.ContextLogger
+	tlsConfig      tls.ServerConfig
+	handler        adapter.V2RayServerTransportHandler
+	config         *config
+	httpServer     *http.Server
+	packetServerMu sync.Mutex
+	packetServer   io.Closer
+	sessions       sync.Map
+	closed         atomic.Bool
 	// sessionTimeout bounds an upload-only session that never receives its
 	// paired download request. It is a field rather than a package constant so
 	// lifecycle tests can exercise cleanup without waiting for the production
@@ -137,21 +138,28 @@ func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 			s.invalid(writer, request, http.StatusBadRequest, E.New("invalid xhttp sequence"))
 			return
 		}
-		limit := s.config.scMaxPost.random()
-		payload, err := s.config.extractPacketPayload(request, limit)
-		if err != nil || len(payload) > limit {
-			releasePacketBuffer(payload)
-			s.invalid(writer, request, http.StatusBadRequest, E.New("invalid xhttp upload"))
-			return
-		}
 		session := s.session(sessionID)
 		if session == nil {
-			releasePacketBuffer(payload)
 			s.invalid(writer, request, http.StatusConflict, E.New("closed xhttp session"))
 			return
 		}
-		if !session.push(packet{sequence: seq, payload: payload}) {
-			releasePacketBuffer(payload)
+		switch session.receivePacket(request, s.config, seq) {
+		case pushAccepted:
+		case pushCanceled:
+			return
+		case pushBusy:
+			// HTTP/1.x otherwise drains the unread body before replying and
+			// can block indefinitely on an upload that never finishes.
+			if request.ProtoMajor == 1 && request.ContentLength != 0 {
+				writer.Header().Set("Connection", "close")
+				_ = http.NewResponseController(writer).SetReadDeadline(time.Now())
+			}
+			s.invalid(writer, request, http.StatusTooManyRequests, E.New("too many concurrent xhttp uploads"))
+			return
+		case pushInvalid:
+			s.invalid(writer, request, http.StatusBadRequest, E.New("invalid xhttp upload"))
+			return
+		default:
 			s.closeSession(sessionID, session)
 			s.invalid(writer, request, http.StatusConflict, E.New("closed xhttp session"))
 			return
@@ -309,15 +317,30 @@ func (s *Server) Serve(listener net.Listener) error {
 }
 
 func (s *Server) Close() error {
+	s.packetServerMu.Lock()
 	s.closed.Store(true)
+	packetServer := s.packetServer
+	s.packetServer = nil
+	s.packetServerMu.Unlock()
 	s.sessions.Range(func(key, value any) bool { s.closeSession(key.(string), value.(*serverSession)); return true })
-	return common.Close(s.httpServer, s.packetServer)
+	return common.Close(s.httpServer, packetServer)
 }
 
 type packet struct {
 	sequence uint64
 	payload  []byte
 }
+
+type pushResult uint8
+
+const (
+	pushAccepted pushResult = iota
+	pushCanceled
+	pushBusy
+	pushInvalid
+	pushClosed
+)
+
 type serverSession struct {
 	reader     *io.PipeReader
 	writer     *io.PipeWriter
@@ -335,6 +358,7 @@ type serverSession struct {
 	ready      []packet
 	next       uint64
 	buffered   int
+	admitted   int
 }
 
 func newServerSession(maxPackets int) *serverSession {
@@ -384,32 +408,89 @@ func (s *serverSession) copyPackets() {
 	}
 }
 
-func (s *serverSession) push(item packet) bool {
+func (s *serverSession) duplicateLocked(sequence uint64) bool {
+	_, pending := s.pending[sequence]
+	return sequence < s.next || pending
+}
+
+func (s *serverSession) receivePacket(request *http.Request, config *config, sequence uint64) pushResult {
+	s.packetMu.Lock()
+	select {
+	case <-s.closed:
+		s.packetMu.Unlock()
+		return pushClosed
+	default:
+	}
+	if s.duplicateLocked(sequence) {
+		s.packetMu.Unlock()
+		return pushAccepted
+	}
+	// Count both body readers and callers waiting in push. Keep one extra
+	// slot for the missing sequence even if all ordinary slots are blocked.
+	if s.admitted >= s.maxPackets && (sequence != s.next || s.admitted > s.maxPackets) {
+		s.packetMu.Unlock()
+		return pushBusy
+	}
+	s.admitted++
+	s.packetMu.Unlock()
+	defer func() {
+		s.packetMu.Lock()
+		s.admitted--
+		s.packetMu.Unlock()
+	}()
+
+	limit := config.scMaxPost.random()
+	payload, err := config.extractPacketPayload(request, limit)
+	if err != nil || len(payload) > limit {
+		releasePacketBuffer(payload)
+		return pushInvalid
+	}
+	result := s.push(request.Context(), packet{sequence: sequence, payload: payload})
+	if result != pushAccepted {
+		releasePacketBuffer(payload)
+	}
+	return result
+}
+
+func (s *serverSession) push(ctx context.Context, item packet) pushResult {
 	// Stream uploads use the pipe directly and never need a packet queue.
 	s.packetOnce.Do(func() { go s.copyPackets() })
+	var stopCancel func() bool
+	defer func() {
+		if stopCancel != nil {
+			stopCancel()
+		}
+	}()
 	s.packetMu.Lock()
 	defer s.packetMu.Unlock()
 	for {
 		select {
 		case <-s.closed:
-			return false
+			return pushClosed
 		default:
 		}
-		if item.sequence < s.next {
-			releasePacketBuffer(item.payload)
-			return true
+		if ctx.Err() != nil {
+			return pushCanceled
 		}
-		if item.sequence > s.next {
-			if _, loaded := s.pending[item.sequence]; loaded {
-				releasePacketBuffer(item.payload)
-				return true
-			}
+		if s.duplicateLocked(item.sequence) {
+			releasePacketBuffer(item.payload)
+			return pushAccepted
 		}
 		if s.buffered >= s.maxPackets {
 			if item.sequence > s.next && len(s.pending) >= s.maxPackets {
-				return false
+				return pushClosed
 			}
 			if item.sequence != s.next || len(s.pending) < s.maxPackets || s.buffered > s.maxPackets {
+				if stopCancel == nil {
+					stopCancel = context.AfterFunc(ctx, func() {
+						s.packetMu.Lock()
+						s.packetCond.Broadcast()
+						s.packetMu.Unlock()
+					})
+					if ctx.Err() != nil {
+						return pushCanceled
+					}
+				}
 				s.packetCond.Wait()
 				continue
 			}
@@ -420,7 +501,7 @@ func (s *serverSession) push(item packet) bool {
 			}
 			s.pending[item.sequence] = item.payload
 			s.buffered++
-			return true
+			return pushAccepted
 		}
 		s.ready = append(s.ready, item)
 		s.buffered++
@@ -435,7 +516,7 @@ func (s *serverSession) push(item packet) bool {
 			s.next++
 		}
 		s.packetCond.Broadcast()
-		return true
+		return pushAccepted
 	}
 }
 
