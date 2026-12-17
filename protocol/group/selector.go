@@ -3,8 +3,14 @@ package group
 import (
 	"context"
 	"io"
+	"math"
 	"net"
+	"net/url"
 	"slices"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
@@ -14,11 +20,13 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common"
+	"github.com/sagernet/sing/common/batch"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
+	"github.com/sagernet/sing/service/pause"
 )
 
 func RegisterSelector(registry *outbound.Registry) {
@@ -26,8 +34,10 @@ func RegisterSelector(registry *outbound.Registry) {
 }
 
 var (
-	_ adapter.OutboundGroup = (*Selector)(nil)
-	_ adapter.Referrer      = (*Selector)(nil)
+	_ adapter.Lifecycle               = (*Selector)(nil)
+	_ adapter.OutboundGroup           = (*Selector)(nil)
+	_ adapter.InterfaceUpdateListener = (*Selector)(nil)
+	_ adapter.Referrer                = (*Selector)(nil)
 )
 
 type Selector struct {
@@ -42,6 +52,22 @@ type Selector struct {
 	history                      *urltest.HistoryStorage
 	interruptGroup               *interrupt.Group
 	interruptExternalConnections bool
+
+	pause          pause.Manager
+	bound          bool
+	healthEnabled  bool
+	healthURL      string
+	healthInterval time.Duration
+	healthTimeout  time.Duration
+	healthStarted  atomic.Bool
+	checkMu        sync.Mutex
+	checking       bool
+	pendingForce   bool
+	checkCancel    context.CancelFunc
+	healthAccess   sync.Mutex
+	healthCtx      context.Context
+	healthCancel   context.CancelFunc
+	closed         bool
 }
 
 func NewSelector(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.SelectorOutboundOptions) (adapter.Outbound, error) {
@@ -56,6 +82,40 @@ func NewSelector(ctx context.Context, router adapter.Router, logger log.ContextL
 		history:                      service.PtrFromContext[urltest.HistoryStorage](ctx),
 		interruptGroup:               interrupt.NewGroup(),
 		interruptExternalConnections: options.InterruptExistConnections,
+		pause:                        service.FromContext[pause.Manager](ctx),
+	}
+	if options.HealthCheck != nil && options.HealthCheck.Enabled {
+		outbound.healthEnabled = true
+		outbound.healthURL = options.HealthCheck.URL
+		if outbound.healthURL != "" {
+			parsedURL, err := url.Parse(outbound.healthURL)
+			if err != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || parsedURL.Hostname() == "" {
+				return nil, E.New("invalid selector health check url: ", outbound.healthURL)
+			}
+			if portStr := parsedURL.Port(); portStr != "" {
+				port, portErr := strconv.Atoi(portStr)
+				if portErr != nil || port < 1 || port > 65535 {
+					return nil, E.New("invalid selector health check url port: ", outbound.healthURL)
+				}
+			}
+		}
+		outbound.healthInterval = time.Duration(options.HealthCheck.Interval)
+		outbound.healthTimeout = time.Duration(options.HealthCheck.Timeout)
+		if outbound.healthInterval == 0 {
+			outbound.healthInterval = C.DefaultURLTestInterval
+		}
+		if outbound.healthTimeout == 0 {
+			outbound.healthTimeout = C.TCPTimeout
+		}
+		if outbound.healthInterval < 0 || outbound.healthTimeout < 0 {
+			return nil, E.New("selector health durations must be positive")
+		}
+		if outbound.healthTimeout > time.Duration(math.MaxUint16)*time.Millisecond {
+			return nil, E.New("selector health timeout must not exceed ", time.Duration(math.MaxUint16)*time.Millisecond)
+		}
+		if outbound.history == nil {
+			return nil, E.New("missing URL test history storage")
+		}
 	}
 	if len(outbound.tags) == 0 {
 		return nil, E.New("missing tags")
@@ -77,17 +137,44 @@ func (s *Selector) Network() []string {
 }
 
 func (s *Selector) Start(stage adapter.StartStage, scope *adapter.Scope) error {
-	if stage != adapter.StartStateStart {
-		return nil
-	}
-	for i, tag := range s.tags {
-		detour, loaded := s.outbound.Outbound(tag)
-		if !loaded {
-			return E.New("outbound ", i, " not found: ", tag)
+	switch stage {
+	case adapter.StartStateStart:
+		for i, tag := range s.tags {
+			detour, loaded := s.outbound.Outbound(tag)
+			if !loaded {
+				return E.New("outbound ", i, " not found: ", tag)
+			}
+			s.outbounds[tag] = detour
 		}
-		s.outbounds[tag] = detour
+		s.bound = true
+		if err := s.restoreSelected(); err != nil {
+			return err
+		}
+	case adapter.StartStateStarted:
+		s.startHealthCheck(scope)
 	}
+	return nil
+}
 
+func (s *Selector) startHealthCheck(scope *adapter.Scope) {
+	if !s.healthEnabled || !s.bound {
+		return
+	}
+	s.healthAccess.Lock()
+	if s.closed || s.healthStarted.Load() {
+		s.healthAccess.Unlock()
+		return
+	}
+	healthCtx, healthCancel := context.WithCancel(scope.Context())
+	s.healthCtx = healthCtx
+	s.healthCancel = healthCancel
+	s.healthStarted.Store(true)
+	s.healthAccess.Unlock()
+	scope.Add(s.Close)
+	go s.healthLoop(healthCtx)
+}
+
+func (s *Selector) restoreSelected() error {
 	if s.Tag() != "" {
 		cacheFile := service.FromContext[adapter.CacheFile](s.ctx)
 		if cacheFile != nil {
@@ -113,6 +200,185 @@ func (s *Selector) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 
 	s.selected.Store(s.outbounds[s.tags[0]])
 	return nil
+}
+
+func (s *Selector) Close() error {
+	s.healthAccess.Lock()
+	s.closed = true
+	s.healthStarted.Store(false)
+	cancel := s.healthCancel
+	s.healthCancel = nil
+	s.healthAccess.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	return nil
+}
+
+func (s *Selector) InterfaceUpdated(ctx context.Context) {
+	if !s.healthStarted.Load() {
+		return
+	}
+	if s.pause != nil && (s.pause.IsDevicePaused() || s.pause.IsNetworkPaused()) {
+		return
+	}
+	s.healthAccess.Lock()
+	healthCtx, closed := s.healthCtx, s.closed
+	s.healthAccess.Unlock()
+	if closed || healthCtx == nil {
+		return
+	}
+	go func() {
+		if ctx != nil && ctx.Err() != nil {
+			return
+		}
+		s.checkOutbounds(healthCtx, true)
+	}()
+}
+
+func (s *Selector) healthLoop(ctx context.Context) {
+	if s.pause == nil || (!s.pause.IsDevicePaused() && !s.pause.IsNetworkPaused()) {
+		s.checkOutbounds(ctx, false)
+	}
+	ticker := time.NewTicker(s.healthInterval)
+	defer ticker.Stop()
+	if s.pause != nil {
+		pauseCallback := pause.RegisterTicker(s.pause, ticker, s.healthInterval, nil)
+		defer s.pause.UnregisterCallback(pauseCallback)
+	}
+	for {
+		select {
+		case <-ticker.C:
+			s.checkOutbounds(ctx, false)
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func (s *Selector) collectHealthTargets() []adapter.Outbound {
+	var targets []adapter.Outbound
+	visited := make(map[string]bool)
+	var collect func(tags []string)
+	collect = func(tags []string) {
+		for _, tag := range tags {
+			if visited[tag] {
+				continue
+			}
+			visited[tag] = true
+			detour, loaded := s.outbounds[tag]
+			if !loaded && s.outbound != nil {
+				detour, loaded = s.outbound.Outbound(tag)
+			}
+			if !loaded || detour == nil {
+				continue
+			}
+			if _, isURLTest := detour.(*URLTest); isURLTest {
+				// URLTest groups manage their own health checks and auto-selection.
+				continue
+			}
+			if nestedGroup, isGroup := detour.(adapter.OutboundGroup); isGroup {
+				collect(nestedGroup.All())
+				continue
+			}
+			if detour.Type() == C.TypeBlock || detour.Type() == C.TypeDNS {
+				continue
+			}
+			if !slices.Contains(detour.Network(), N.NetworkTCP) {
+				continue
+			}
+			targets = append(targets, detour)
+		}
+	}
+	collect(s.tags)
+	return targets
+}
+
+func (s *Selector) commitHealthResult(roundCtx context.Context, tag string, delay uint16, testErr error) {
+	s.healthAccess.Lock()
+	defer s.healthAccess.Unlock()
+	if s.closed || roundCtx.Err() != nil {
+		return
+	}
+	if testErr != nil {
+		s.logger.Debug("outbound ", tag, " unavailable: ", testErr)
+		s.history.DeleteURLTestHistoryForURL(tag, s.healthURL, true)
+		return
+	}
+	s.logger.Debug("outbound ", tag, " available: ", delay, "ms")
+	s.history.StoreURLTestHistoryForURL(tag, s.healthURL, &adapter.URLTestHistory{
+		Time:  time.Now(),
+		Delay: delay,
+	}, true)
+}
+
+func (s *Selector) checkOutbounds(ctx context.Context, force bool) {
+	if ctx.Err() != nil {
+		return
+	}
+	s.checkMu.Lock()
+	if s.checking {
+		if force {
+			s.pendingForce = true
+			if s.checkCancel != nil {
+				s.checkCancel()
+			}
+		}
+		s.checkMu.Unlock()
+		return
+	}
+	s.checking = true
+	s.checkMu.Unlock()
+
+	for {
+		roundCtx, roundCancel := context.WithCancel(ctx)
+		s.checkMu.Lock()
+		s.checkCancel = roundCancel
+		s.checkMu.Unlock()
+
+		s.runHealthRound(roundCtx, force)
+		roundCancel()
+
+		s.checkMu.Lock()
+		s.checkCancel = nil
+		if s.pendingForce && ctx.Err() == nil {
+			s.pendingForce = false
+			force = true
+			s.checkMu.Unlock()
+			continue
+		}
+		s.checking = false
+		s.checkMu.Unlock()
+		return
+	}
+}
+
+func (s *Selector) runHealthRound(roundCtx context.Context, force bool) {
+	if roundCtx.Err() != nil {
+		return
+	}
+	targets := s.collectHealthTargets()
+	if len(targets) == 0 {
+		return
+	}
+	b, _ := batch.New(roundCtx, batch.WithConcurrencyNum[any](10))
+	freshWindow := s.healthInterval / 2
+	for _, detour := range targets {
+		tag := detour.Tag()
+		if !force {
+			if history := s.history.LoadURLTestHistoryForURL(tag, s.healthURL); history != nil && time.Since(history.Time) < freshWindow {
+				continue
+			}
+		}
+		b.Go(tag, func() (any, error) {
+			checkCtx, cancel := context.WithTimeout(roundCtx, s.healthTimeout)
+			defer cancel()
+			delay, testErr := urltest.URLTest(checkCtx, s.healthURL, detour)
+			s.commitHealthResult(roundCtx, tag, delay, testErr)
+			return nil, nil
+		})
+	}
+	b.Wait()
 }
 
 func (s *Selector) All() []string {

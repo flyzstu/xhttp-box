@@ -6945,6 +6945,66 @@
           "type": "object",
           "properties": {
             "type": {
+              "const": "kcp-over-tcp"
+            },
+            "tag": {
+              "type": "string"
+            },
+            "psk": {
+              "type": "string"
+            },
+            "interface": {
+              "type": "string"
+            },
+            "local_ip": {
+              "type": "string"
+            },
+            "server_name": {
+              "type": "string"
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "normal",
+                "fast",
+                "fast2",
+                "fast3"
+              ]
+            },
+            "mtu": {
+              "type": "integer"
+            },
+            "window": {
+              "type": "integer"
+            },
+            "data_shards": {
+              "type": "integer"
+            },
+            "parity_shards": {
+              "type": "integer"
+            },
+            "listen": {
+              "type": "string"
+            },
+            "listen_port": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 65535
+            }
+          },
+          "required": [
+            "type",
+            "psk",
+            "server_name",
+            "listen",
+            "listen_port"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
               "const": "mixed"
             },
             "tag": {
@@ -12237,6 +12297,72 @@
           "type": "object",
           "properties": {
             "type": {
+              "const": "kcp-over-tcp"
+            },
+            "tag": {
+              "type": "string"
+            },
+            "psk": {
+              "type": "string"
+            },
+            "interface": {
+              "type": "string"
+            },
+            "local_ip": {
+              "type": "string"
+            },
+            "server_name": {
+              "type": "string"
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "normal",
+                "fast",
+                "fast2",
+                "fast3"
+              ]
+            },
+            "mtu": {
+              "type": "integer"
+            },
+            "window": {
+              "type": "integer"
+            },
+            "data_shards": {
+              "type": "integer"
+            },
+            "parity_shards": {
+              "type": "integer"
+            },
+            "server": {
+              "type": "string"
+            },
+            "server_port": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 65535
+            },
+            "conn_num": {
+              "type": "integer"
+            },
+            "gateway_mac": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "psk",
+            "server_name",
+            "server",
+            "server_port"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
               "const": "naive"
             },
             "tag": {
@@ -12640,6 +12766,9 @@
             },
             "interrupt_exist_connections": {
               "type": "boolean"
+            },
+            "health_check": {
+              "$ref": "#/$defs/SelectorHealthCheckOptions"
             }
           },
           "required": [
@@ -16129,6 +16258,24 @@
           "additionalProperties": false
         }
       ]
+    },
+    "SelectorHealthCheckOptions": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "url": {
+          "type": "string"
+        },
+        "interval": {
+          "$ref": "#/$defs/Duration"
+        },
+        "timeout": {
+          "$ref": "#/$defs/Duration"
+        }
+      },
+      "additionalProperties": false
     },
     "ServerOptions": {
       "type": "object",

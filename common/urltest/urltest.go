@@ -3,6 +3,7 @@ package urltest
 import (
 	"context"
 	"crypto/tls"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -20,15 +21,34 @@ import (
 	"github.com/sagernet/sing/common/observable"
 )
 
+const DefaultURLTestLink = "https://www.gstatic.com/generate_204"
+
+// NormalizeLink returns the canonical URL used as the history scope key.
+func NormalizeLink(link string) string {
+	if link == "" {
+		return DefaultURLTestLink
+	}
+	return link
+}
+
+type historyKey struct {
+	tag  string
+	link string
+}
+
 type HistoryStorage struct {
-	access       sync.RWMutex
-	delayHistory map[string]*adapter.URLTestHistory
-	updateHooks  []*observable.Subscriber[struct{}]
+	access        sync.RWMutex
+	delayHistory  map[string]*adapter.URLTestHistory
+	delaySource   map[string]string
+	scopedHistory map[historyKey]*adapter.URLTestHistory
+	updateHooks   []*observable.Subscriber[struct{}]
 }
 
 func NewHistoryStorage() *HistoryStorage {
 	return &HistoryStorage{
-		delayHistory: make(map[string]*adapter.URLTestHistory),
+		delayHistory:  make(map[string]*adapter.URLTestHistory),
+		delaySource:   make(map[string]string),
+		scopedHistory: make(map[historyKey]*adapter.URLTestHistory),
 	}
 }
 
@@ -56,6 +76,7 @@ func (s *HistoryStorage) LoadURLTestHistory(tag string) *adapter.URLTestHistory 
 func (s *HistoryStorage) DeleteURLTestHistory(tag string) {
 	s.access.Lock()
 	delete(s.delayHistory, tag)
+	delete(s.delaySource, tag)
 	s.notifyUpdated()
 	s.access.Unlock()
 }
@@ -63,7 +84,67 @@ func (s *HistoryStorage) DeleteURLTestHistory(tag string) {
 func (s *HistoryStorage) StoreURLTestHistory(tag string, history *adapter.URLTestHistory) {
 	s.access.Lock()
 	s.delayHistory[tag] = history
+	s.delaySource[tag] = ""
 	s.notifyUpdated()
+	s.access.Unlock()
+}
+
+// LoadURLTestHistoryForURL returns the history recorded for (tag, link),
+// falling back to an unscoped global entry written directly via StoreURLTestHistory.
+func (s *HistoryStorage) LoadURLTestHistoryForURL(tag, link string) *adapter.URLTestHistory {
+	if s == nil {
+		return nil
+	}
+	norm := NormalizeLink(link)
+	s.access.RLock()
+	defer s.access.RUnlock()
+	if h := s.scopedHistory[historyKey{tag: tag, link: norm}]; h != nil {
+		return h
+	}
+	if src := s.delaySource[tag]; src == "" || src == norm {
+		return s.delayHistory[tag]
+	}
+	return nil
+}
+
+// StoreURLTestHistoryForURL records history under (tag, link). When updateGlobal
+// is true, it also updates the global tag entry used by Clash API unless another
+// URL already owns that entry and this probe is non-default.
+func (s *HistoryStorage) StoreURLTestHistoryForURL(tag, link string, history *adapter.URLTestHistory, updateGlobal bool) {
+	norm := NormalizeLink(link)
+	s.access.Lock()
+	if s.scopedHistory == nil {
+		s.scopedHistory = make(map[historyKey]*adapter.URLTestHistory)
+	}
+	if s.delaySource == nil {
+		s.delaySource = make(map[string]string)
+	}
+	s.scopedHistory[historyKey{tag: tag, link: norm}] = history
+	if updateGlobal {
+		existing := s.delayHistory[tag]
+		src := s.delaySource[tag]
+		if existing == nil || src == "" || src == norm || norm == DefaultURLTestLink {
+			s.delayHistory[tag] = history
+			s.delaySource[tag] = norm
+			s.notifyUpdated()
+		}
+	}
+	s.access.Unlock()
+}
+
+// DeleteURLTestHistoryForURL removes the scoped history for (tag, link), and
+// only clears the global tag entry if it was written by the same link (or unscoped).
+func (s *HistoryStorage) DeleteURLTestHistoryForURL(tag, link string, updateGlobal bool) {
+	norm := NormalizeLink(link)
+	s.access.Lock()
+	delete(s.scopedHistory, historyKey{tag: tag, link: norm})
+	if updateGlobal {
+		if src := s.delaySource[tag]; src == "" || src == norm {
+			delete(s.delayHistory, tag)
+			delete(s.delaySource, tag)
+			s.notifyUpdated()
+		}
+	}
 	s.access.Unlock()
 }
 
@@ -127,6 +208,10 @@ func urlTest(ctx context.Context, link string, detour N.Dialer) (t uint16, err e
 	if err != nil {
 		return
 	}
+	var clientTimeout time.Duration
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		clientTimeout = C.TCPTimeout
+	}
 	client := http.Client{
 		Transport: &http.Transport{
 			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -140,7 +225,7 @@ func urlTest(ctx context.Context, link string, detour N.Dialer) (t uint16, err e
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
-		Timeout: C.TCPTimeout,
+		Timeout: clientTimeout,
 	}
 	defer client.CloseIdleConnections()
 	resp, err := client.Do(req.WithContext(ctx))
@@ -148,6 +233,10 @@ func urlTest(ctx context.Context, link string, detour N.Dialer) (t uint16, err e
 		return
 	}
 	resp.Body.Close()
-	t = uint16(time.Since(start) / time.Millisecond)
+	elapsed := time.Since(start) / time.Millisecond
+	if elapsed > math.MaxUint16 {
+		return 0, context.DeadlineExceeded
+	}
+	t = uint16(elapsed)
 	return
 }
