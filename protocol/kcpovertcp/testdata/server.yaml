@@ -1,0 +1,1 @@
+{"mode": "server", "psk": "lab-only-12345678901234567890", "interface": "eth0", "tls": {"enabled": true, "sni": "lab.example", "server_names": ["lab.example"]}, "kcp": {"sndwnd": 2048, "rcvwnd": 2048, "data_shards": 10, "parity_shards": 3}, "listen_addr": "192.0.2.2:40443"}

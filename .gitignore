@@ -22,3 +22,8 @@
 CLAUDE.md
 AGENTS.md
 /.claude/
+
+# local scratch: baseline builds and KCP experiment workspaces
+/.kcp-work/
+/.perf-baseline/
+/.perf-fixed/
