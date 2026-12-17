@@ -525,6 +525,9 @@ func parseServerHelloFlight(raw []byte) (*parsedServerHelloFlight, error) {
 				return nil, ErrInvalidTLSRecord
 			}
 			body := payload[4 : 4+hsLen]
+			if len(body) < 2+NonceLen+1 {
+				return nil, ErrInvalidTLSRecord
+			}
 			off := 2
 			copy(out.serverNonce[:], body[off:off+NonceLen])
 			off += 32

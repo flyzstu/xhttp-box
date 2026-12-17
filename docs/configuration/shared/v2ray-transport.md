@@ -339,8 +339,8 @@ HTTP client is created; zero disables that limit. `max_connections` and
   for an HTTP client.
 * `h_max_request_times`: total HTTP requests allowed for an HTTP client.
 * `h_max_reusable_secs`: lifetime in seconds before an HTTP client is retired.
-* `h_keep_alive_period`: HTTP client keepalive period in seconds; `0` disables
-  it. Negative values are invalid.
+* `h_keep_alive_period`: HTTP client keepalive period in seconds. If unset or
+  `0`, the default of 30 seconds applies. Negative values are invalid.
 
 #### download_settings
 

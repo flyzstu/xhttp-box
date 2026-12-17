@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/log"
@@ -17,7 +18,7 @@ type Manager struct {
 	ctx          context.Context
 	logger       log.Logger
 	dnsRouter    adapter.DNSRouter
-	mode         string
+	mode         atomic.Pointer[string]
 	modeList     []string
 	updateAccess sync.Mutex
 	updateHooks  []*observable.Subscriber[struct{}]
@@ -30,13 +31,14 @@ func NewManager(ctx context.Context, logger log.Logger, defaultMode string, mode
 	if !common.Contains(modeList, defaultMode) {
 		modeList = append([]string{defaultMode}, modeList...)
 	}
-	return &Manager{
+	m := &Manager{
 		ctx:       ctx,
 		logger:    logger,
 		dnsRouter: service.FromContext[adapter.DNSRouter](ctx),
-		mode:      defaultMode,
 		modeList:  modeList,
 	}
+	m.mode.Store(&defaultMode)
+	return m
 }
 
 func (m *Manager) Name() string {
@@ -53,14 +55,17 @@ func (m *Manager) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		if common.Any(m.modeList, func(it string) bool {
 			return strings.EqualFold(it, mode)
 		}) {
-			m.mode = mode
+			m.mode.Store(&mode)
 		}
 	}
 	return nil
 }
 
 func (m *Manager) Mode() string {
-	return m.mode
+	if p := m.mode.Load(); p != nil {
+		return *p
+	}
+	return ""
 }
 
 func (m *Manager) ModeList() []string {
@@ -82,11 +87,13 @@ func (m *Manager) SetMode(newMode string) {
 	if !common.Contains(m.modeList, newMode) {
 		return
 	}
-	if newMode == m.mode {
+	m.updateAccess.Lock()
+	if cur := m.mode.Load(); cur != nil && newMode == *cur {
+		m.updateAccess.Unlock()
 		return
 	}
-	m.mode = newMode
-	m.updateAccess.Lock()
+	modeCopy := newMode
+	m.mode.Store(&modeCopy)
 	for _, hook := range m.updateHooks {
 		hook.Emit(struct{}{})
 	}

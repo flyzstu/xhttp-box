@@ -99,24 +99,32 @@ func (s *Server) downloadZIP(body io.Reader, output string) error {
 		return err
 	}
 	defer reader.Close()
+	cleanOutput := filepath.Clean(output)
 	trimDir := zipIsInSingleDirectory(reader.File)
 	for _, file := range reader.File {
 		if file.FileInfo().IsDir() {
 			continue
 		}
-		pathElements := strings.Split(file.Name, "/")
+		pathElements := strings.Split(strings.ReplaceAll(file.Name, "\\", "/"), "/")
 		if trimDir {
 			pathElements = pathElements[1:]
 		}
-		saveDirectory := output
+		if len(pathElements) == 0 {
+			continue
+		}
+		saveDirectory := cleanOutput
 		if len(pathElements) > 1 {
 			saveDirectory = filepath.Join(saveDirectory, filepath.Join(pathElements[:len(pathElements)-1]...))
 		}
-		err = filemanager.MkdirAll(s.ctx, saveDirectory, 0o755)
+		savePath := filepath.Join(saveDirectory, pathElements[len(pathElements)-1])
+		rel, relErr := filepath.Rel(cleanOutput, savePath)
+		if relErr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			return E.New("invalid zip entry path: ", file.Name)
+		}
+		err = filemanager.MkdirAll(s.ctx, filepath.Dir(savePath), 0o755)
 		if err != nil {
 			return err
 		}
-		savePath := filepath.Join(saveDirectory, pathElements[len(pathElements)-1])
 		err = downloadZIPEntry(s.ctx, file, savePath)
 		if err != nil {
 			return err

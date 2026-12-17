@@ -171,6 +171,48 @@ func TestNewWeightedValidation(t *testing.T) {
 	}
 }
 
+func TestWeightedConcurrentRotateAndQuarantineInvariants(t *testing.T) {
+	weighted := newWeightedForTest(5, 3, 2)
+	var wg sync.WaitGroup
+	for g := range 16 {
+		wg.Go(func() {
+			for i := range 200 {
+				network := N.NetworkTCP
+				if (g+i)%2 == 1 {
+					network = N.NetworkUDP
+				}
+				_, member := weighted.selectOutbound(network)
+				if member != nil && i%25 == 0 {
+					weighted.recordPassiveResult(member, errors.New("transient"))
+				} else if member != nil {
+					weighted.recordPassiveResult(member, nil)
+				}
+				if i%40 == 0 {
+					m := weighted.members[(g+i)%len(weighted.members)]
+					if weighted.prepareProbe(m, time.Now().Add(2*time.Minute)) {
+						weighted.recordProbeResult(m, 10, nil)
+					}
+				}
+			}
+		})
+	}
+	wg.Wait()
+
+	// Verify smooth WRR current weights stay bounded and do not drift/overflow.
+	weighted.access.Lock()
+	defer weighted.access.Unlock()
+	var totalWeight int64
+	for _, m := range weighted.members {
+		totalWeight += int64(m.weight)
+	}
+	for _, m := range weighted.members {
+		require.GreaterOrEqual(t, m.currentTCP, -totalWeight*2)
+		require.LessOrEqual(t, m.currentTCP, totalWeight*2)
+		require.GreaterOrEqual(t, m.currentUDP, -totalWeight*2)
+		require.LessOrEqual(t, m.currentUDP, totalWeight*2)
+	}
+}
+
 func BenchmarkWeightedSelected(b *testing.B) {
 	weights := make([]uint32, 128)
 	for i := range weights {

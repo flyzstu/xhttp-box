@@ -72,6 +72,9 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		if err != nil {
 			return nil, err
 		}
+		if tlsConfig != nil {
+			inbound.server.ConfigureTLS(tlsConfig)
+		}
 		inbound.tlsConfig = tlsConfig
 	}
 	inbound.listener = listener.New(listener.Options{

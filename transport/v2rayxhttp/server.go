@@ -223,13 +223,19 @@ func (s *Server) keepStreamUpResponseAlive(writer http.ResponseWriter, request *
 	if s.config.scStreamUp.to <= 0 || !(request.Header.Get("Referer") != "" || s.config.paddingObfs) {
 		return false
 	}
+	rc := http.NewResponseController(writer)
 	for {
+		if s.closed.Load() {
+			return true
+		}
+		_ = rc.SetWriteDeadline(time.Now().Add(C.TCPTimeout))
 		if _, err := io.WriteString(writer, strings.Repeat("X", s.config.padding.random())); err != nil {
 			return true
 		}
 		if flusher, ok := writer.(http.Flusher); ok {
 			flusher.Flush()
 		}
+		_ = rc.SetWriteDeadline(time.Time{})
 		timer := time.NewTimer(time.Duration(s.config.scStreamUp.random()) * time.Second)
 		select {
 		case <-request.Context().Done():
@@ -284,9 +290,9 @@ func (s *Server) writeCORS(writer http.ResponseWriter, request *http.Request) {
 	origin := request.Header.Get("Origin")
 	if origin == "" {
 		writer.Header()["Access-Control-Allow-Origin"] = headerWildcard
-	} else {
-		writer.Header().Set("Access-Control-Allow-Origin", origin)
+		return
 	}
+	writer.Header().Set("Access-Control-Allow-Origin", origin)
 	if s.config.sessionPlacement == placementCookie || s.config.seqPlacement == placementCookie || s.config.dataPlacement == placementCookie || s.config.paddingPlacement == placementCookie {
 		writer.Header()["Access-Control-Allow-Credentials"] = headerTrue
 	}

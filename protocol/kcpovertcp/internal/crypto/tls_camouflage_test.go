@@ -192,6 +192,30 @@ func TestTLSSealOpenZeroAllocs(t *testing.T) {
 	}
 }
 
+func TestParseServerHelloFlightRejectsTruncatedBody(t *testing.T) {
+	for _, hsLen := range []int{0, 1, 2 + NonceLen} {
+		// Build a 5-byte TLS Handshake record header + 39-byte payload whose
+		// inner handshake length is shorter than 2+NonceLen+1 (35 bytes).
+		payload := make([]byte, 4+2+32+1)
+		payload[0] = TLSHandshakeServerHello
+		payload[1] = byte(hsLen >> 16)
+		payload[2] = byte(hsLen >> 8)
+		payload[3] = byte(hsLen)
+
+		rec := make([]byte, 5+len(payload))
+		rec[0] = TLSRecordHandshake
+		rec[1] = 0x03
+		rec[2] = 0x03
+		binary.BigEndian.PutUint16(rec[3:5], uint16(len(payload)))
+		copy(rec[5:], payload)
+
+		_, err := parseServerHelloFlight(rec)
+		if !errors.Is(err, ErrInvalidTLSRecord) {
+			t.Fatalf("hsLen=%d: expected ErrInvalidTLSRecord, got %v", hsLen, err)
+		}
+	}
+}
+
 func BenchmarkTLSSealOpenAESGCM(b *testing.B) {
 	var k, hp [32]byte
 	var iv [12]byte

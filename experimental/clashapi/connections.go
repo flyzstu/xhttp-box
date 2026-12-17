@@ -111,17 +111,11 @@ func getConnections(ctx context.Context, trafficManager *trafficcontrol.Manager)
 			return
 		}
 
-		conn, _, _, err := ws.UpgradeHTTP(r, w)
-		if err != nil {
-			return
-		}
-		defer conn.Close()
-
 		intervalStr := r.URL.Query().Get("interval")
 		interval := 1000
 		if intervalStr != "" {
 			t, err := strconv.Atoi(intervalStr)
-			if err != nil {
+			if err != nil || t <= 0 {
 				render.Status(r, http.StatusBadRequest)
 				render.JSON(w, r, ErrBadRequest)
 				return
@@ -129,6 +123,12 @@ func getConnections(ctx context.Context, trafficManager *trafficcontrol.Manager)
 
 			interval = t
 		}
+
+		conn, _, _, err := ws.UpgradeHTTP(r, w)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
 
 		buf := &bytes.Buffer{}
 		sendSnapshot := func() error {

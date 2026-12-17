@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	M "github.com/sagernet/sing/common/metadata"
@@ -17,18 +18,25 @@ type responseConn struct {
 	flusher http.Flusher
 	done    <-chan struct{}
 	access  sync.Mutex
-	closed  bool
+	closed  atomic.Bool
 }
 
 func newResponseConn(reader io.Reader, writer http.ResponseWriter, done <-chan struct{}) *responseConn {
 	flusher, _ := writer.(http.Flusher)
 	return &responseConn{reader: reader, writer: writer, flusher: flusher, done: done}
 }
-func (c *responseConn) Read(buffer []byte) (int, error) { return c.reader.Read(buffer) }
+
+func (c *responseConn) Read(buffer []byte) (int, error) {
+	if c.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	return c.reader.Read(buffer)
+}
+
 func (c *responseConn) Write(buffer []byte) (int, error) {
 	c.access.Lock()
 	defer c.access.Unlock()
-	if c.closed {
+	if c.closed.Load() {
 		return 0, net.ErrClosed
 	}
 	n, err := c.writer.Write(buffer)
@@ -41,7 +49,7 @@ func (c *responseConn) Write(buffer []byte) (int, error) {
 func (c *responseConn) Close() error {
 	c.access.Lock()
 	defer c.access.Unlock()
-	c.closed = true
+	c.closed.Store(true)
 	return nil
 }
 
