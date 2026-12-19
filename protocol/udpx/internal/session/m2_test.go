@@ -249,3 +249,30 @@ func TestM2SharedWindow(t *testing.T) {
 	require.Equal(t, p, e.readN(t, x, len(p)))
 	require.Equal(t, p, e.readN(t, y, len(p)))
 }
+
+func TestM2RecentACK(t *testing.T) {
+	p := newRoute(0)
+	for _, n := range []uint64{8, 6, 9, 7, 4, 4} {
+		p.ackRanges(n)
+	}
+	require.Equal(t, []wire.Range{{Lo: 6, Hi: 9}, {Lo: 3, Hi: 4}}, p.ackRanges(3))
+	for n := uint64(20); n < 30; n++ {
+		p.ackRanges(n)
+	}
+	require.Equal(t, []wire.Range{{Lo: 23, Hi: 30}}, p.ackRanges(30))
+}
+func TestM2LossWithStaleRTT(t *testing.T) {
+	c := newCubic()
+	now := testTime()
+	c.OnAck(contract.Feedback{Packet: contract.Sent{PN: 1}, Now: now, RTT: time.Millisecond})
+	for i := uint64(2); i < 6; i++ {
+		p := contract.Sent{PN: i, Size: 1200, At: now}
+		c.OnSent(p)
+		c.OnLoss(contract.Feedback{Packet: p, Now: now})
+	}
+	require.Equal(t, 8*datagramBudget, c.WindowBytes())
+	p := contract.Sent{PN: 6, Size: 1200, At: now}
+	c.OnSent(p)
+	c.OnLoss(contract.Feedback{Packet: p, Now: now.Add(time.Second)})
+	require.Less(t, c.WindowBytes(), 8*datagramBudget)
+}

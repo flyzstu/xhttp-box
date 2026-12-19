@@ -1143,6 +1143,10 @@ func (s *session) handleFrame(ev recvEvent) {
 
 // pnReceived reports whether the PN bit is already set, without mutating.
 func (s *session) pnReceived(pn uint64) bool {
+	// A future PN can alias a still-valid slot. Only advance after processing.
+	if pn > s.recvHighest || s.pnTooOld(pn) {
+		return false
+	}
 	idx := pn % maxRecvPNs
 	return s.recvBitmap[idx/64]&(uint64(1)<<(idx%64)) != 0
 }
@@ -1153,8 +1157,9 @@ func (s *session) markReceived(pn uint64) bool {
 		if pn-s.recvHighest >= maxRecvPNs {
 			s.recvBitmap = [maxRecvPNs / 64]uint64{}
 		} else {
-			for p := s.recvHighest + 1; p < pn; p++ {
-				s.clearPNBit(p)
+			// Clear (highest, pn], including the reused destination slot.
+			for p := s.recvHighest; p < pn; p++ {
+				s.clearPNBit(p + 1)
 			}
 		}
 		s.recvHighest = pn
@@ -1630,7 +1635,8 @@ func (s *session) removeOp(o *op) {
 }
 
 func (s *session) maybeReleaseStream(st *stream) {
-	if st.released || st.reset {
+	// A FIN ACK covers only that packet. Older chunks may still need ARQ.
+	if st.released || st.reset || len(st.sendOps) != 0 {
 		return
 	}
 	if st.sentFIN && st.sentFINAcked && st.recvFIN && st.recvDelivered >= st.finalSize && st.recvBytes == 0 && len(st.readWaiters) == 0 {
@@ -1641,22 +1647,19 @@ func (s *session) maybeReleaseStream(st *stream) {
 // detectLoss marks inflight records lost by the three-later-ACKed rule or
 // the RTO clamp, settles them once, and schedules retransmission.
 func (s *session) detectLoss(now time.Time) {
-	for i := 0; i < len(s.recordList); i++ {
+	// Records stay in send order. Count newer ACKs once per path instead
+	// of rescanning the entire history for every in-flight record.
+	newer := make(map[uint16]int)
+	for i := len(s.recordList) - 1; i >= 0; i-- {
 		rec := s.recordList[i]
+		if rec.acked {
+			newer[rec.path]++
+			continue
+		}
 		if !rec.inflight || rec.lost || rec.settled {
 			continue
 		}
-		laterAcked := 0
-		for j := 0; j < len(s.recordList); j++ {
-			other := s.recordList[j]
-			if other.path == rec.path && other.acked && other.sendSeq > rec.sendSeq {
-				laterAcked++
-				if laterAcked >= 3 {
-					break
-				}
-			}
-		}
-		if laterAcked >= 3 || now.Sub(rec.at) >= s.pathRTO(rec.route) {
+		if newer[rec.path] >= 3 || now.Sub(rec.at) >= s.pathRTO(rec.route) {
 			s.settleLoss(rec, now)
 		}
 	}

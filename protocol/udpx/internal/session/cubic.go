@@ -11,6 +11,8 @@ import (
 
 // cubic tracks bytes, with the cubic polynomial expressed in MSS and seconds.
 type cubic struct {
+	minRTT, latest                           time.Duration
+	sampled                                  time.Time
 	window, threshold, peak, origin, k, reno float64
 	used                                     int
 	last, next, epoch                        time.Time
@@ -47,6 +49,13 @@ func (c *cubic) OnSent(p contract.Sent) {
 
 func (c *cubic) settle(f contract.Feedback) bool {
 	c.used -= f.Packet.Size
+	if f.RTT > 0 {
+		c.latest = f.RTT
+		c.sampled = f.Now
+		if c.minRTT == 0 || f.RTT < c.minRTT {
+			c.minRTT = f.RTT
+		}
+	}
 	if f.SRTT > 0 {
 		c.srtt = f.SRTT
 	}
@@ -60,6 +69,11 @@ func (c *cubic) OnLoss(f contract.Feedback) {
 	c.recovery = c.highest
 	c.peak = c.window
 	c.window = max(2*datagramBudget, c.window*0.7)
+	// Limit repeated cuts only with fresh low-delay feedback. Timeouts and
+	// growing queues retain the ordinary two-MSS minimum.
+	if c.minRTT > 0 && f.Now.Sub(c.sampled) <= c.srtt && c.latest <= c.minRTT+c.minRTT/8 {
+		c.window = max(c.window, min(c.peak, 8*datagramBudget))
+	}
 	c.threshold = c.window
 	c.epoch = time.Time{}
 }

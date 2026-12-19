@@ -5,6 +5,7 @@ package session
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/sagernet/sing-box/protocol/udpx/internal/contract"
@@ -19,6 +20,7 @@ type PathEvent struct {
 	Confirmed, Validated, Retired bool
 }
 type route struct {
+	recent         []uint64
 	id             uint16
 	cc             contract.CongestionControl
 	srtt, variance time.Duration
@@ -216,4 +218,32 @@ func (r *sendRecord) rtt(s *session) time.Duration {
 		return r.route.srtt
 	}
 	return s.srtt
+}
+
+// Repeat recent positive acknowledgments on the same path. Never infer
+// receipt from a gap, including PN gaps filled by ACK-only packets.
+func (p *route) ackRanges(pn uint64) []wire.Range {
+	for i, n := range p.recent {
+		if n == pn {
+			p.recent = append(p.recent[:i], p.recent[i+1:]...)
+			break
+		}
+	}
+	if len(p.recent) == 8 {
+		p.recent = p.recent[1:]
+	}
+	p.recent = append(p.recent, pn)
+	nums := slices.Clone(p.recent)
+	slices.Sort(nums)
+	var ranges []wire.Range
+	for i := len(nums) - 1; i >= 0; i-- {
+		n := nums[i]
+		last := len(ranges) - 1
+		if last >= 0 && ranges[last].Lo-1 == n {
+			ranges[last].Lo = n
+		} else {
+			ranges = append(ranges, wire.Range{Lo: n, Hi: n})
+		}
+	}
+	return ranges
 }

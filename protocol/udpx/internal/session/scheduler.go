@@ -273,6 +273,11 @@ func (s *session) schedule() {
 		pn := target.pn
 		s.ackQ = s.ackQ[1:]
 		body := &wire.ACKBody{Path: target.path, Ranges: []wire.Range{{Lo: pn, Hi: pn}}}
+		if s.m2 != nil {
+			if p := s.m2.routes[target.path]; p != nil {
+				body.Ranges = p.ackRanges(pn)
+			}
+		}
 		o := &op{kind: opACK, body: body, transient: true}
 		s.statACKsSent.Add(1)
 		s.dispatchSend(sendJob{op: o, body: body, size: wire.EncodedSize(body)})
