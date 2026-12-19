@@ -125,9 +125,13 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
+          BUILD_TAGS="$(cat release/DEFAULT_BUILD_TAGS_OTHERS)"
+          if [[ "$TARGET_OS" == "linux" ]]; then
+            BUILD_TAGS="${BUILD_TAGS},with_kcp_over_tcp"
+          fi
           go build -v -trimpath \
             -o "dist/xhttp-box${{ matrix.os == 'windows' && '.exe' || '' }}" \
-            -tags "$(cat release/DEFAULT_BUILD_TAGS_OTHERS)" \
+            -tags "$BUILD_TAGS" \
             -ldflags "-X 'github.com/sagernet/sing-box/constant.Version=$VERSION' $(cat release/LDFLAGS) -s -w -buildid=" \
             ./cmd/sing-box
 
@@ -278,3 +282,4 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             VERSION=${{ env.VERSION }}
+            EXTRA_TAGS=with_kcp_over_tcp
