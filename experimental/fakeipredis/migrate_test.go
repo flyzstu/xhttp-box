@@ -175,7 +175,7 @@ func TestMigrateRejectBrokenReverse(t *testing.T) {
 	client := newTestClient(t, "broken")
 	path := filepath.Join(t.TempDir(), "cache.db")
 	writeTestCacheDB(t, path)
-	db, err := bbolt.Open(path, 0600, nil)
+	db, err := bbolt.Open(path, 0o600, nil)
 	require.NoError(t, err)
 	require.NoError(t, db.Update(func(tx *bbolt.Tx) error {
 		return tx.Bucket([]byte(migrateBucketAddress)).Delete(netip.MustParseAddr("198.18.0.2").AsSlice())
