@@ -5,7 +5,9 @@ package udpx
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"net"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -30,13 +32,22 @@ type InboundOptions struct {
 }
 type server struct {
 	inbound.Adapter
-	ctx      context.Context
-	listener *listener.Listener
-	router   adapter.ConnectionRouterEx
-	cfg      *tls.Config
-	fec      bool
-	outerCC  bool
-	cc       string
+	ctx         context.Context
+	listener    *listener.Listener
+	router      adapter.ConnectionRouterEx
+	cfg         *tls.Config
+	fec         bool
+	outerCC     bool
+	cc          string
+	transport   string
+	psk         string
+	cipher      string
+	iface       string
+	localIP     string
+	gatewayMAC  string
+	serverNames []string
+	listenIP    string
+	listenPort  uint16
 
 	stripeMu     sync.Mutex
 	stripeGroups map[[16]byte]*stripeGroup
@@ -49,16 +60,47 @@ type stripeGroup struct {
 
 func RegisterInbound(r *inbound.Registry) {
 	inbound.Register[InboundOptions](r, Type, func(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, o InboundOptions) (adapter.Inbound, error) {
-		cfg, err := o.config(true, "")
-		if err != nil {
-			return nil, err
+		var cfg *tls.Config
+		if o.Transport != "faketcp" {
+			var err error
+			cfg, err = o.config(true, "")
+			if err != nil {
+				return nil, err
+			}
+		} else if o.PSK == "" {
+			return nil, errors.New("udpx: faketcp requires psk")
 		}
-		return &server{Adapter: inbound.NewAdapter(Type, tag), ctx: ctx, router: router, cfg: cfg, fec: o.FEC, outerCC: o.OuterCC, cc: o.CC, listener: listener.New(listener.Options{Context: ctx, Logger: logger, Listen: o.ListenOptions})}, nil
+		var listenIP string
+		if o.Listen != nil {
+			listenIP = o.Listen.Build(netip.IPv4Unspecified()).String()
+		}
+		return &server{
+			Adapter:     inbound.NewAdapter(Type, tag),
+			ctx:         ctx,
+			router:      router,
+			cfg:         cfg,
+			fec:         o.FEC,
+			outerCC:     o.OuterCC,
+			cc:          o.CC,
+			transport:   o.Transport,
+			psk:         o.PSK,
+			cipher:      o.Cipher,
+			iface:       o.Interface,
+			localIP:     o.LocalIP,
+			gatewayMAC:  o.GatewayMAC,
+			serverNames: o.ServerNames,
+			listenIP:    listenIP,
+			listenPort:  o.ListenPort,
+			listener:    listener.New(listener.Options{Context: ctx, Logger: logger, Listen: o.ListenOptions}),
+		}, nil
 	})
 }
 func (s *server) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStateStart {
 		return nil
+	}
+	if s.transport == "faketcp" {
+		return s.startFakeTCP(scope)
 	}
 	pc, err := s.listener.ListenUDP()
 	if err != nil {

@@ -28,9 +28,9 @@ const (
 	datagramBudget        = wire.MaxDatagramSize
 	maxStreamChunk        = wire.MaxStreamData
 
-	initialCredit    uint64 = 262144
-	creditStep       uint64 = 65536
-	maxStreamRecv           = 256 * 1024 // per stream, ordered + reordered
+	initialCredit    uint64 = 1048576
+	creditStep       uint64 = 262144
+	maxStreamRecv           = 1024 * 1024 // per stream, ordered + reordered
 	maxConnRecv             = 16 * 1024 * 1024
 	maxRecvPNs              = 4096
 	maxInflight             = 4096
@@ -48,7 +48,7 @@ const (
 
 	initialSRTT   = 200 * time.Millisecond
 	initialRTTVar = 100 * time.Millisecond
-	minRTO        = 200 * time.Millisecond
+	minRTO        = 50 * time.Millisecond
 	maxRTO        = 3 * time.Second
 	pingIdle      = 20 * time.Second
 	closeIdle     = 90 * time.Second
@@ -244,7 +244,7 @@ type session struct {
 
 	streams       map[uint32]*stream
 	nextOpenID    uint32 // client: next odd id to allocate
-	pendingOpen   *openState
+	pendingOpens  map[uint32]*openState
 	acceptQueue   []*stream
 	pendingAccept *request
 	expectedID    uint32 // server: next odd id to accept
@@ -362,6 +362,7 @@ func start(client bool, io contract.PacketIO, clock contract.Clock, m2 bool) *se
 		sendRecords:      make(map[uint64]*sendRecord),
 		earlyACKs:        make(map[uint64]time.Time),
 		streams:          make(map[uint32]*stream),
+		pendingOpens:     make(map[uint32]*openState),
 		nextOpenID:       1,
 		expectedID:       1,
 		refusedOpen:      make(map[uint32]struct{}),
@@ -753,10 +754,10 @@ func (s *session) shutdown(cause error) {
 	s.dgramRecvWait = nil
 	s.dgramRecvQ = nil
 	s.dgramRecvBytes = 0
-	if s.pendingOpen != nil {
-		s.pendingOpen.finish(nil, cause)
-		s.pendingOpen = nil
+	for _, po := range s.pendingOpens {
+		po.finish(nil, cause)
 	}
+	s.pendingOpens = nil
 	if s.pendingAccept != nil {
 		s.pendingAccept.respond(acceptResult{err: cause})
 		s.pendingAccept = nil
@@ -1019,7 +1020,10 @@ func (s *session) handleStreamReq(req *request, fn func(*stream, *request)) {
 // handleCancel processes an abandoned Open/Accept. A sent OPEN keeps its
 // retransmission; after it settles, a RESET(1) follows (prototype §2).
 func (s *session) handleCancel(target chan any) {
-	if po := s.pendingOpen; po != nil && po.req.reply == target {
+	for id, po := range s.pendingOpens {
+		if po.req.reply != target {
+			continue
+		}
 		cause := context.Canceled
 		if po.req.ctx != nil && po.req.ctx.Err() != nil {
 			cause = context.Cause(po.req.ctx)
@@ -1033,6 +1037,7 @@ func (s *session) handleCancel(target chan any) {
 			if st := s.streams[po.id]; st != nil && !st.reset && !st.released {
 				s.abortStreamErr(st, wire.ResetCancel, cause)
 			}
+			delete(s.pendingOpens, id)
 			return
 		}
 		if !po.op.sentOnce {
@@ -1044,9 +1049,11 @@ func (s *session) handleCancel(target chan any) {
 				s.releaseStream(st)
 			}
 			po.finish(nil, cause)
-			s.pendingOpen = nil
-			// Never sent: reuse the id so the server sees no gap.
-			s.nextOpenID = po.id
+			delete(s.pendingOpens, id)
+			// Never sent and was the most recent id: reuse the id.
+			if s.nextOpenID == po.id+2 {
+				s.nextOpenID = po.id
+			}
 			return
 		}
 		po.resetAfterAck = true
@@ -1066,15 +1073,28 @@ func (s *session) handleCancel(target chan any) {
 	}
 }
 
+func (s *session) hasPendingOpen() bool {
+	for _, po := range s.pendingOpens {
+		if !po.finished {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *session) handleOpen(req *request) {
 	if req.ctx != nil && req.ctx.Err() != nil {
 		req.respond(openResult{err: context.Cause(req.ctx)})
 		return
 	}
-	if s.pendingOpen != nil && !s.pendingOpen.op.done {
-		// OPEN is serial: one outstanding OPEN per connection.
-		req.respond(openResult{err: E.New("udpx: open already in progress")})
-		return
+	if s.m2 == nil {
+		for _, po := range s.pendingOpens {
+			if !po.op.done {
+				// M1 OPEN is serial: one outstanding OPEN per connection.
+				req.respond(openResult{err: E.New("udpx: open already in progress")})
+				return
+			}
+		}
 	}
 	if s.activeStreams >= maxActiveStreams {
 		req.respond(openResult{err: E.New("udpx: stream limit reached")})
@@ -1097,7 +1117,7 @@ func (s *session) handleOpen(req *request) {
 	o := &op{kind: opOpen, streamID: id, seq: s.nextOpSeq, body: &wire.OpenBody{ID: id}}
 	s.nextOpSeq++
 	s.ops = append(s.ops, o)
-	s.pendingOpen = &openState{req: req, id: id, op: o, stream: st}
+	s.pendingOpens[id] = &openState{req: req, id: id, op: o, stream: st}
 }
 
 func (s *session) handleAccept(req *request) {
@@ -1201,6 +1221,19 @@ func (s *session) pnTooOld(pn uint64) bool {
 }
 
 func (s *session) queueACK(pn uint64, path uint16) {
+	if s.m2 != nil {
+		if p := s.m2.routes[path]; p != nil {
+			p.recordRecv(pn)
+		}
+		for i := range s.ackQ {
+			if s.ackQ[i].path == path {
+				if pn > s.ackQ[i].pn {
+					s.ackQ[i].pn = pn
+				}
+				return
+			}
+		}
+	}
 	if len(s.ackQ) >= maxACKQueue {
 		// Bounded ACK queue: dropping an ACK is allowed; the peer's
 		// retransmission recovers it.
@@ -1319,11 +1352,11 @@ func (s *session) processMaxData(body *wire.MaxDataBody) bool {
 }
 
 func (s *session) processReset(body *wire.ResetBody) bool {
-	if po := s.pendingOpen; po != nil && po.id == body.ID && !po.op.done {
+	if po := s.pendingOpens[body.ID]; po != nil && !po.op.done {
 		po.op.done = true
 		po.op.release()
 		s.removeOp(po.op)
-		s.pendingOpen = nil
+		delete(s.pendingOpens, body.ID)
 		err := errStreamRefused
 		if body.Code != wire.ResetRefused {
 			err = E.New("udpx: open reset, code ", body.Code)
@@ -1595,7 +1628,7 @@ func (s *session) completeOpen(o *op) {
 	o.done = true
 	o.release()
 	s.removeOp(o)
-	po := s.pendingOpen
+	po := s.pendingOpens[o.streamID]
 	if po == nil || po.op != o {
 		return
 	}

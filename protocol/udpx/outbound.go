@@ -167,6 +167,14 @@ type client struct {
 	fec         bool
 	outerCC     bool
 	cc          string
+	transport   string
+	psk         string
+	cipher      string
+	iface       string
+	localIP     string
+	gatewayMAC  string
+	serverName  string
+	fakeState   *fakeTCPClientState
 	poolSize    int
 	maxStreams  int
 	stripes     int
@@ -189,6 +197,8 @@ type pooledSession struct {
 	qsMu      sync.Mutex
 	qs        []*quic.Conn
 	ml        *multiLink
+	closer    io.Closer
+	alive     func() bool
 	streams   atomic.Int32
 	closed    atomic.Bool
 	openSem   chan struct{}
@@ -215,6 +225,9 @@ func (s *pooledStream) Close() error {
 func (ps *pooledSession) healthy() bool {
 	if ps.closed.Load() {
 		return false
+	}
+	if ps.alive != nil {
+		return ps.alive()
 	}
 	ps.qsMu.Lock()
 	defer ps.qsMu.Unlock()
@@ -251,13 +264,22 @@ func (ps *pooledSession) close() {
 	if ps.ml != nil {
 		_ = ps.ml.Close()
 	}
+	if ps.closer != nil {
+		_ = ps.closer.Close()
+	}
 }
 
 func RegisterOutbound(r *outbound.Registry) {
 	outbound.Register[OutboundOptions](r, Type, func(ctx context.Context, _ adapter.Router, _ log.ContextLogger, tag string, o OutboundOptions) (adapter.Outbound, error) {
-		cfg, err := o.config(false, o.ServerName)
-		if err != nil {
-			return nil, err
+		var cfg *tls.Config
+		if o.Transport != "faketcp" {
+			var err error
+			cfg, err = o.config(false, o.ServerName)
+			if err != nil {
+				return nil, err
+			}
+		} else if o.PSK == "" {
+			return nil, errors.New("udpx: faketcp requires psk")
 		}
 		dst := o.ServerOptions.Build()
 		if !dst.IsIP() || dst.Port == 0 {
@@ -285,6 +307,13 @@ func RegisterOutbound(r *outbound.Registry) {
 			fec:         o.FEC,
 			outerCC:     o.OuterCC,
 			cc:          o.CC,
+			transport:   o.Transport,
+			psk:         o.PSK,
+			cipher:      o.Cipher,
+			iface:       o.Interface,
+			localIP:     o.LocalIP,
+			gatewayMAC:  o.GatewayMAC,
+			serverName:  o.ServerName,
 			poolSize:    normalizePoolSize(o.PoolSize),
 			maxStreams:  normalizeMaxStreams(o.MaxStreamsPerSession),
 			stripes:     normalizeStripes(o.Stripes),
@@ -296,12 +325,17 @@ func RegisterOutbound(r *outbound.Registry) {
 }
 func (c *client) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage == adapter.StartStateStart {
+		if c.transport == "faketcp" {
+			if err := c.startFakeTCP(scope); err != nil {
+				return err
+			}
+		}
 		scope.Add(func() error {
 			c.cancel()
 			c.closePool()
 			return nil
 		})
-		if c.hopInterval > 0 {
+		if c.hopInterval > 0 && c.transport != "faketcp" {
 			go c.hopLoop()
 		}
 	}
@@ -706,6 +740,9 @@ func (c *client) connect(ctx context.Context, alpn string) (*quic.Conn, session.
 }
 
 func (c *client) dialPooled(ctx context.Context) (*pooledSession, error) {
+	if c.transport == "faketcp" {
+		return c.dialFakeTCPSession(ctx)
+	}
 	stripes := c.stripesOrDefault()
 	var sessionID [16]byte
 	if _, err := rand.Read(sessionID[:]); err != nil {
@@ -729,7 +766,7 @@ func (c *client) dialPooled(ctx context.Context) (*pooledSession, error) {
 			q.CloseWithError(1, "setup failed")
 			return nil, err
 		}
-		return &pooledSession{tr: tr, sessionID: sessionID, stripes: 1, qs: []*quic.Conn{q}, openSem: make(chan struct{}, 1)}, nil
+		return &pooledSession{tr: tr, sessionID: sessionID, stripes: 1, qs: []*quic.Conn{q}, openSem: make(chan struct{}, 16)}, nil
 	}
 	ml := newMultiLink()
 	type stripeResult struct {
@@ -805,7 +842,7 @@ func (c *client) dialPooled(ctx context.Context) (*pooledSession, error) {
 		ml.Close()
 		return nil, err
 	}
-	return &pooledSession{tr: tr, sessionID: sessionID, stripes: stripes, qs: qs, ml: ml, openSem: make(chan struct{}, 1)}, nil
+	return &pooledSession{tr: tr, sessionID: sessionID, stripes: stripes, qs: qs, ml: ml, openSem: make(chan struct{}, 16)}, nil
 }
 
 func (c *client) watchPooled(ps *pooledSession) {

@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sagernet/sing-box/protocol/kcpovertcp/internal/socks5"
+	"github.com/sagernet/sing-box/protocol/internal/socks5"
 	"github.com/sagernet/sing/common/buf"
 
 	"github.com/stretchr/testify/require"

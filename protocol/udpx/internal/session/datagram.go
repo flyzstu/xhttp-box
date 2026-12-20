@@ -305,7 +305,7 @@ func (s *session) snapshotStats() Stats {
 	st := Stats{
 		ActiveStreams:     s.activeStreams,
 		AcceptQueue:       len(s.acceptQueue),
-		PendingOpen:       s.pendingOpen != nil && !s.pendingOpen.finished,
+		PendingOpen:       s.hasPendingOpen(),
 		PendingAccept:     s.pendingAccept != nil,
 		ConnRecvBytes:     s.connRecvBytes,
 		SendBudget:        s.sendBudgetUsed,

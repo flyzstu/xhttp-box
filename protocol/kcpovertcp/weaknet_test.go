@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sagernet/sing-box/protocol/kcpovertcp/internal/faketcp"
-	"github.com/sagernet/sing-box/protocol/kcpovertcp/internal/rawlink"
+	"github.com/sagernet/sing-box/protocol/internal/faketcp"
+	"github.com/sagernet/sing-box/protocol/internal/rawlink"
 
 	"github.com/stretchr/testify/require"
 )

@@ -44,8 +44,16 @@ type Security struct {
 	// By default it is disabled so congestion control and pacing are owned by
 	// the inner UDPX session only.
 	OuterCC bool `json:"outer_cc,omitempty"`
-	// CC selects the inner congestion controller ("cubic" or "bbr").
+	// CC selects the inner congestion controller ("cubic", "bbr", or "brutal").
 	CC string `json:"cc,omitempty"`
+	// Transport selects the outer carrier: "" / "quic" (default) or "faketcp".
+	Transport   string   `json:"transport,omitempty"`
+	PSK         string   `json:"psk,omitempty"`
+	Cipher      string   `json:"cipher,omitempty"`
+	Interface   string   `json:"interface,omitempty"`
+	LocalIP     string   `json:"local_ip,omitempty"`
+	GatewayMAC  string   `json:"gateway_mac,omitempty"`
+	ServerNames []string `json:"server_names,omitempty"`
 }
 
 func (o Security) config(server bool, name string) (*tls.Config, error) {

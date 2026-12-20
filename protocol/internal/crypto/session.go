@@ -1,4 +1,4 @@
-//go:build linux && with_kcp_over_tcp
+//go:build linux && (with_kcp_over_tcp || with_udpx)
 
 // Adapted from filefox/kcp-over-tcp v1.0.0 (AGPL-3.0), 2026-12-16. Local imports and build constraints.
 package crypto
@@ -12,7 +12,7 @@ import (
 	"math"
 	"sync"
 
-	"github.com/sagernet/sing-box/protocol/kcpovertcp/internal/packet"
+	"github.com/sagernet/sing-box/protocol/internal/packet"
 
 	"golang.org/x/crypto/chacha20poly1305"
 )

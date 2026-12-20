@@ -7,7 +7,7 @@ import (
 	"net"
 	"testing"
 
-	"github.com/sagernet/sing-box/protocol/kcpovertcp/internal/socks5"
+	"github.com/sagernet/sing-box/protocol/internal/socks5"
 
 	"github.com/stretchr/testify/require"
 )

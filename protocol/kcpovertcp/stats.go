@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/log"
-	"github.com/sagernet/sing-box/protocol/kcpovertcp/internal/faketcp"
+	"github.com/sagernet/sing-box/protocol/internal/faketcp"
 
 	"github.com/xtaci/kcp-go/v5"
 )

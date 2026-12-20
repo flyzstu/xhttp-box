@@ -15,8 +15,8 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/protocol/kcpovertcp/internal/config"
-	"github.com/sagernet/sing-box/protocol/kcpovertcp/internal/faketcp"
-	"github.com/sagernet/sing-box/protocol/kcpovertcp/internal/rawlink"
+	"github.com/sagernet/sing-box/protocol/internal/faketcp"
+	"github.com/sagernet/sing-box/protocol/internal/rawlink"
 
 	"github.com/xtaci/smux"
 )

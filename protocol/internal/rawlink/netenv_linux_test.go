@@ -1,4 +1,4 @@
-//go:build linux && with_kcp_over_tcp
+//go:build linux && (with_kcp_over_tcp || with_udpx)
 
 package rawlink
 

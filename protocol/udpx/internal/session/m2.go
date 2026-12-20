@@ -36,9 +36,12 @@ func newRoute(id uint16) *route {
 
 func newRouteWithCC(id uint16, ccName string) *route {
 	var cc contract.CongestionControl
-	if ccName == "bbr" {
+	switch ccName {
+	case "bbr":
 		cc = newBBR()
-	} else {
+	case "brutal":
+		cc = newBrutal()
+	default:
 		cc = newCubic()
 	}
 	return &route{id: id, cc: cc, srtt: initialSRTT, variance: initialRTTVar}
@@ -82,19 +85,22 @@ func (s *session) SetFEC(k, r byte) error {
 }
 func (s *session) ApplyPath(e PathEvent) error { return s.configure(func() error { return s.move(e) }) }
 
-// SetCC selects the per-path congestion controller ("cubic" or "bbr").
+// SetCC selects the per-path congestion controller ("cubic", "bbr", or "brutal").
 func (s *session) SetCC(name string) error {
 	return s.configure(func() error {
 		switch name {
-		case "", "cubic", "bbr":
+		case "", "cubic", "bbr", "brutal":
 		default:
 			return wire.ErrMalformed
 		}
 		s.m2.ccName = name
 		for _, p := range s.m2.routes {
-			if name == "bbr" {
+			switch name {
+			case "bbr":
 				p.cc = newBBR()
-			} else {
+			case "brutal":
+				p.cc = newBrutal()
+			default:
 				p.cc = newCubic()
 			}
 		}
@@ -288,19 +294,23 @@ func (r *sendRecord) rtt(s *session) time.Duration {
 	return s.srtt
 }
 
-// Repeat recent positive acknowledgments on the same path. Never infer
-// receipt from a gap, including PN gaps filled by ACK-only packets.
-func (p *route) ackRanges(pn uint64) []wire.Range {
+func (p *route) recordRecv(pn uint64) {
 	for i, n := range p.recent {
 		if n == pn {
 			p.recent = append(p.recent[:i], p.recent[i+1:]...)
 			break
 		}
 	}
-	if len(p.recent) == 8 {
-		p.recent = p.recent[1:]
+	if len(p.recent) >= 8 {
+		p.recent = p.recent[len(p.recent)-7:]
 	}
 	p.recent = append(p.recent, pn)
+}
+
+// Repeat recent positive acknowledgments on the same path. Never infer
+// receipt from a gap, including PN gaps filled by ACK-only packets.
+func (p *route) ackRanges(pn uint64) []wire.Range {
+	p.recordRecv(pn)
 	nums := slices.Clone(p.recent)
 	slices.Sort(nums)
 	var ranges []wire.Range
