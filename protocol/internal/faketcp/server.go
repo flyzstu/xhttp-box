@@ -35,6 +35,7 @@ type ServerConfig struct {
 type pendingEntry struct {
 	srcMAC    [6]byte
 	tpl       packet.HeaderTemplate
+	peerOffer packet.TCPOffer
 	isnC      uint32
 	isnS      uint32
 	createdAt time.Time
@@ -56,6 +57,7 @@ type activePeer struct {
 	cachedServerAuth []byte
 	lastSeen         atomic.Int64
 	ipID             atomic.Uint32
+	winTrack         tcpWindowTracker
 }
 
 type ServerConn struct {
@@ -90,6 +92,9 @@ func ListenServer(link rawlink.RawLink, cfg ServerConfig) (*ServerConn, error) {
 	if cfg.SessionTimeout <= 0 {
 		cfg.SessionTimeout = 90 * time.Second
 	}
+	if cfg.TLS.Enabled && cfg.TLS.Flights == nil {
+		cfg.TLS.Flights = crypto.NewTLSFlightStore()
+	}
 
 	s := &ServerConn{
 		cfg:       cfg,
@@ -119,6 +124,22 @@ func (s *ServerConn) ActiveCount() int {
 	n := len(s.active)
 	s.mu.RUnlock()
 	return n
+}
+
+// SetTLSFlights atomically updates the sampled real-site TLS 1.3 ServerHello flight
+// shapes used when answering authenticated TLS-camouflaged clients.
+func (s *ServerConn) SetTLSFlights(profiles []crypto.TLSFlightProfile) {
+	if s.cfg.TLS.Flights != nil {
+		s.cfg.TLS.Flights.Set(profiles)
+	}
+}
+
+// TLSFlightCount returns the number of active sampled ServerHello flight profiles.
+func (s *ServerConn) TLSFlightCount() int {
+	if s.cfg.TLS.Flights == nil {
+		return 0
+	}
+	return s.cfg.TLS.Flights.Count()
 }
 
 func (s *ServerConn) PeerMAC(key PeerKey) ([6]byte, bool) {
@@ -237,23 +258,31 @@ func (s *ServerConn) handleSYN(key PeerKey, pkt *packet.ParsedFrame, now time.Ti
 				s.cfg.ListenPort,
 				pkt.SrcPort,
 			),
+			peerOffer: packet.ParseTCPOptions(pkt.Options),
 			isnC:      pkt.Seq,
 			isnS:      isnS,
 			createdAt: now,
 		}
+		pe.tpl.SetTTL(serverProfileLinux.ttl)
 		s.pending[key] = pe
 	} else {
 		pe.isnC = pkt.Seq
 		pe.srcMAC = pkt.SrcMAC
+		pe.peerOffer = packet.ParseTCPOptions(pkt.Options)
 		pe.createdAt = now
 	}
 	tpl := pe.tpl
+	peerOffer := pe.peerOffer
 	isnS := pe.isnS
 	ackNum := pe.isnC + 1
 	s.mu.Unlock()
 
 	buf := s.pool.Get()
-	n := tpl.BuildSYNACK(buf[:], isnS, ackNum, 1)
+	var optBuf [12]byte
+	synOpts := buildServerSYNACKOptions(optBuf[:], peerOffer, tpl.IsIPv6())
+	synWin := serverProfileLinux.synWindow(tpl.IsIPv6())
+	// Authentic Linux server SYN-ACKs emit IPv4 Identification = 0 (DF=1).
+	n := tpl.BuildSYNACKWithOpts(buf[:], isnS, ackNum, synWin, synOpts, 0)
 	_ = s.link.WritePacketData(buf[:n])
 	s.pool.Put(buf)
 }
@@ -268,10 +297,10 @@ func (s *ServerConn) handleClientAuth(key PeerKey, pkt *packet.ParsedFrame, now 
 		cached := ap.cachedServerAuth
 		authSeq := ap.authSeq
 		rcvNxt := ap.rcvNxt
-		tpl := ap.tpl
 		ap.mu.Unlock()
 		if len(cached) > 0 {
-			s.sendAuthFrame(&tpl, cached, authSeq, rcvNxt, uint16(ap.ipID.Add(1)))
+			ap.lastSeen.Store(now.UnixNano())
+			s.sendAuthFlight(ap, cached, authSeq, rcvNxt)
 		} else if s.cfg.Hooks.OnAuthDrop != nil {
 			s.cfg.Hooks.OnAuthDrop()
 		}
@@ -321,13 +350,16 @@ func (s *ServerConn) handleClientAuth(key PeerKey, pkt *packet.ParsedFrame, now 
 		cachedServerAuth: serverAuth,
 	}
 	peer.lastSeen.Store(now.UnixNano())
+	peer.winTrack.init(serverProfileLinux.initWindow(pe.tpl.IsIPv6()), serverProfileLinux.maxWin, serverProfileLinux.wscale)
+	peer.winTrack.setNegotiatedScale(serverProfileLinux.wscale, pe.peerOffer.Scale)
+	peer.winTrack.onRecv(uint32(len(pkt.Payload)))
 
 	s.mu.Lock()
 	delete(s.pending, key)
 	s.active[key] = peer
 	s.mu.Unlock()
 
-	s.sendAuthFrame(&peer.tpl, serverAuth, authSeq, rcvNxt, uint16(peer.ipID.Add(1)))
+	s.sendAuthFlight(peer, serverAuth, authSeq, rcvNxt)
 }
 
 // sendRST emits a bare RST|ACK for peer using its current sequence state so
@@ -348,14 +380,24 @@ func (s *ServerConn) sendRST(peer *activePeer) {
 	s.pool.Put(buf)
 }
 
-func (s *ServerConn) sendAuthFrame(tpl *packet.HeaderTemplate, payload []byte, seq, ack uint32, ipID uint16) {
-	buf := s.pool.Get()
-	copy(buf[packet.FixedHeaderLen:], payload)
-	n, err := tpl.BuildDataFrame(buf[:], len(payload), seq, ack, ipID)
-	if err == nil {
-		_ = s.link.WritePacketData(buf[:n])
+func (s *ServerConn) sendAuthFlight(peer *activePeer, payload []byte, seq, ack uint32) {
+	segs := crypto.SplitTLSRecordsForTCP(payload, 1360)
+	curSeq := seq
+	for i, seg := range segs {
+		buf := s.pool.Get()
+		copy(buf[packet.FixedHeaderLen:], seg)
+		flags := packet.FlagACK
+		if i == len(segs)-1 {
+			flags = packet.FlagPSH | packet.FlagACK
+		}
+		win := peer.winTrack.advertise(len(s.rxCh), cap(s.rxCh), curSeq)
+		n, err := peer.tpl.BuildDataFrameWithOpts(buf[:], len(seg), curSeq, ack, flags, win, uint16(peer.ipID.Add(1)))
+		if err == nil {
+			_ = s.link.WritePacketData(buf[:n])
+		}
+		s.pool.Put(buf)
+		curSeq += uint32(len(seg))
 	}
-	s.pool.Put(buf)
 }
 
 func (s *ServerConn) handleData(key PeerKey, pkt *packet.ParsedFrame, now time.Time) {
@@ -402,6 +444,7 @@ func (s *ServerConn) handleData(key PeerKey, pkt *packet.ParsedFrame, now time.T
 		peer.cachedServerAuth = nil
 	}
 	peer.mu.Unlock()
+	peer.winTrack.onRecv(uint32(len(pkt.Payload)))
 	peer.lastSeen.Store(now.UnixNano())
 
 	if s.cfg.Hooks.OnRx != nil {
@@ -561,7 +604,8 @@ func (s *ServerConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	ack := peer.rcvNxt
 	peer.mu.Unlock()
 
-	frameLen, err := peer.tpl.BuildDataFrame(frame[:], sealedLen, seq, ack, uint16(peer.ipID.Add(1)))
+	win := peer.winTrack.advertise(len(s.rxCh), cap(s.rxCh), seq)
+	frameLen, err := peer.tpl.BuildDataFrameWithOpts(frame[:], sealedLen, seq, ack, packet.FlagPSH|packet.FlagACK, win, uint16(peer.ipID.Add(1)))
 	if err != nil {
 		s.pool.Put(frame)
 		return 0, err

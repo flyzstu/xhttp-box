@@ -60,9 +60,11 @@ type ClientConn struct {
 	authDoneCh   chan struct{}
 	authDoneOnce sync.Once
 
-	ipID       atomic.Uint32
-	lastTxNano atomic.Int64
-	lastRxNano atomic.Int64
+	ipID         atomic.Uint32
+	lastTxNano   atomic.Int64
+	lastRxNano   atomic.Int64
+	stackProfile tcpStackProfile
+	winTrack     tcpWindowTracker
 
 	rxCh       chan rxItem
 	readDL     *deadlineSignal
@@ -135,6 +137,7 @@ func dialClientInternal(ctx context.Context, link rawlink.RawLink, mux *ClientMu
 	}
 
 	c.localAddr = NewPeerAddr(cfg.Env.LocalIP, c.localPort)
+	c.stackProfile = clientStackProfile(cfg.TLS.Fingerprint)
 	c.tpl = packet.NewHeaderTemplate(
 		net.HardwareAddr(cfg.Env.LocalMAC[:]),
 		net.HardwareAddr(cfg.Env.GatewayMAC[:]),
@@ -143,6 +146,8 @@ func dialClientInternal(ctx context.Context, link rawlink.RawLink, mux *ClientMu
 		c.localPort,
 		cfg.ServerPort,
 	)
+	c.tpl.SetTTL(c.stackProfile.ttl)
+	c.winTrack.init(c.stackProfile.initWindow(c.tpl.IsIPv6()), c.stackProfile.maxWin, c.stackProfile.wscale)
 
 	if mux != nil {
 		if err := mux.RegisterPort(c.localPort, c.handleFrame); err != nil {
@@ -275,7 +280,8 @@ func (c *ClientConn) nextIPID() uint16 {
 
 func (c *ClientConn) sendSYN() error {
 	buf := c.pool.Get()
-	n := c.tpl.BuildSYN(buf[:], c.isnC, c.nextIPID())
+	opts := buildClientSYNOptions(c.stackProfile, c.tpl.IsIPv6())
+	n := c.tpl.BuildSYNWithOpts(buf[:], c.isnC, c.stackProfile.synWindow(c.tpl.IsIPv6()), opts[:], c.nextIPID())
 	err := c.writer(buf[:n])
 	c.pool.Put(buf)
 	if err == nil {
@@ -286,7 +292,8 @@ func (c *ClientConn) sendSYN() error {
 
 func (c *ClientConn) sendACK(seq, ack uint32) error {
 	buf := c.pool.Get()
-	n := c.tpl.BuildACK(buf[:], seq, ack, c.nextIPID())
+	win := c.winTrack.advertise(len(c.rxCh), cap(c.rxCh), seq)
+	n := c.tpl.BuildACKWithWindow(buf[:], seq, ack, win, c.nextIPID())
 	err := c.writer(buf[:n])
 	c.pool.Put(buf)
 	if err == nil {
@@ -298,7 +305,8 @@ func (c *ClientConn) sendACK(seq, ack uint32) error {
 func (c *ClientConn) sendRawPayload(payload []byte, seq, ack uint32) error {
 	buf := c.pool.Get()
 	copy(buf[packet.FixedHeaderLen:], payload)
-	n, err := c.tpl.BuildDataFrame(buf[:], len(payload), seq, ack, c.nextIPID())
+	win := c.winTrack.advertise(len(c.rxCh), cap(c.rxCh), seq)
+	n, err := c.tpl.BuildDataFrameWithOpts(buf[:], len(payload), seq, ack, packet.FlagPSH|packet.FlagACK, win, c.nextIPID())
 	if err != nil {
 		c.pool.Put(buf)
 		return err
@@ -326,6 +334,8 @@ func (c *ClientConn) handleFrame(pkt *packet.ParsedFrame) {
 
 	if phase == clientPhaseSynSent {
 		if (pkt.Flags&(packet.FlagSYN|packet.FlagACK)) == (packet.FlagSYN|packet.FlagACK) && pkt.Ack == c.isnC+1 {
+			offer := packet.ParseTCPOptions(pkt.Options)
+			c.winTrack.setNegotiatedScale(c.stackProfile.wscale, offer.Scale)
 			select {
 			case c.synAckCh <- pkt.Seq:
 			default:
@@ -388,6 +398,7 @@ func (c *ClientConn) handleFrame(pkt *packet.ParsedFrame) {
 	}
 	if c.cfg.TLS.Enabled {
 		if pkt.Payload[0] == crypto.TLSRecordChangeCipherSpec {
+			c.winTrack.onRecv(uint32(len(pkt.Payload)))
 			return
 		}
 		if pkt.Payload[0] != crypto.TLSRecordAppData || cipher == nil {
@@ -412,6 +423,7 @@ func (c *ClientConn) handleFrame(pkt *packet.ParsedFrame) {
 		}
 		return
 	}
+	c.winTrack.onRecv(uint32(len(pkt.Payload)))
 
 	endSeq := pkt.Seq + uint32(len(pkt.Payload))
 	c.stateMu.Lock()
@@ -599,7 +611,8 @@ func (c *ClientConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 	ack := c.rcvNxt
 	c.stateMu.Unlock()
 
-	frameLen, err := c.tpl.BuildDataFrame(frame[:], sealedLen, seq, ack, c.nextIPID())
+	win := c.winTrack.advertise(len(c.rxCh), cap(c.rxCh), seq)
+	frameLen, err := c.tpl.BuildDataFrameWithOpts(frame[:], sealedLen, seq, ack, packet.FlagPSH|packet.FlagACK, win, c.nextIPID())
 	if err != nil {
 		c.pool.Put(frame)
 		return 0, err

@@ -9,8 +9,8 @@ import (
 	"net"
 	"sync"
 
-	"github.com/sagernet/sing-box/protocol/kcpovertcp/internal/config"
 	"github.com/sagernet/sing-box/protocol/internal/faketcp"
+	"github.com/sagernet/sing-box/protocol/kcpovertcp/internal/config"
 
 	kcp "github.com/xtaci/kcp-go/v5"
 	"github.com/xtaci/smux"
