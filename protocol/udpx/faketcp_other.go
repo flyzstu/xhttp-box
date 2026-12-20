@@ -5,6 +5,7 @@ package udpx
 import (
 	"context"
 	"errors"
+	"net"
 
 	"github.com/sagernet/sing-box/adapter"
 )
@@ -20,5 +21,9 @@ func (c *client) startFakeTCP(_ *adapter.Scope) error {
 }
 
 func (c *client) dialFakeTCPSession(_ context.Context) (*pooledSession, error) {
+	return nil, errors.New("udpx: faketcp transport is only supported on Linux")
+}
+
+func (c *client) listenFakeTCPPacket(_ context.Context) (net.PacketConn, error) {
 	return nil, errors.New("udpx: faketcp transport is only supported on Linux")
 }

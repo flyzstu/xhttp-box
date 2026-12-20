@@ -1194,6 +1194,9 @@ func (c *client) DialContext(ctx context.Context, network string, dst M.Socksadd
 	}
 }
 func (c *client) ListenPacket(ctx context.Context, _ M.Socksaddr) (net.PacketConn, error) {
+	if c.transport == "faketcp" {
+		return c.listenFakeTCPPacket(ctx)
+	}
 	q, tr, err := c.connect(ctx, udpALPN)
 	if err != nil {
 		return nil, err

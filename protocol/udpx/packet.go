@@ -26,7 +26,11 @@ type packetConn struct {
 }
 
 func newPacketConn(l link, tr contract.Transport) *packetConn {
-	p := &packetConn{tr: tr, local: l.q.LocalAddr(), ctx: l.q.Context(), read: pipe.MakeDeadline(), write: pipe.MakeDeadline(), inbox: make(chan []byte, 32)}
+	return newPacketConnWithAddr(l.q.Context(), l.q.LocalAddr(), tr)
+}
+
+func newPacketConnWithAddr(ctx context.Context, local net.Addr, tr contract.Transport) *packetConn {
+	p := &packetConn{tr: tr, local: local, ctx: ctx, read: pipe.MakeDeadline(), write: pipe.MakeDeadline(), inbox: make(chan []byte, 32)}
 	go func() {
 		defer close(p.inbox)
 		for {

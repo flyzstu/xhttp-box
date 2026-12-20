@@ -16,7 +16,11 @@ import (
 	"github.com/sagernet/sing-box/protocol/internal/faketcp"
 	"github.com/sagernet/sing-box/protocol/internal/rawlink"
 	"github.com/sagernet/sing-box/protocol/udpx/internal/contract"
+	"github.com/sagernet/sing-box/protocol/udpx/internal/session"
 	"github.com/sagernet/sing-box/protocol/udpx/internal/wire"
+	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/bufio"
+	M "github.com/sagernet/sing/common/metadata"
 )
 
 const (
@@ -242,6 +246,7 @@ func (s *server) serveFakeTCP(sc *faketcp.ServerConn) {
 			ctx := log.ContextWithNewID(s.ctx)
 			go func(peerAddr net.Addr, peerLink *fakeTCPServerLink) {
 				defer peerLink.Close()
+				go s.serveFakeTCPUDP(ctx, peerAddr, peerLink, tr)
 				s.serveTCPStreams(ctx, peerAddr, tr)
 			}(addr, pl)
 		} else {
@@ -312,4 +317,52 @@ func (c *client) dialFakeTCPSession(ctx context.Context) (*pooledSession, error)
 		alive:   ftLink.alive,
 		openSem: make(chan struct{}, 16),
 	}, nil
+}
+
+func (s *server) serveFakeTCPUDP(ctx context.Context, peerAddr net.Addr, peerLink *fakeTCPServerLink, tr session.Experiment) {
+	p := newPacketConnWithAddr(ctx, peerLink.sc.LocalAddr(), tr)
+	b := buf.NewSize(1200)
+	dst, err := p.ReadPacket(b)
+	if err != nil {
+		b.Release()
+		return
+	}
+	md := adapter.InboundContext{
+		Inbound:     s.Tag(),
+		InboundType: Type,
+		Source:      M.SocksaddrFromNet(peerAddr),
+		Destination: dst,
+	}
+	s.router.RoutePacketConnectionEx(ctx, bufio.NewCachedPacketConn(p, b, dst), md, nil)
+}
+
+func (c *client) listenFakeTCPPacket(ctx context.Context) (net.PacketConn, error) {
+	if c.fakeState == nil {
+		return nil, errors.New("udpx: faketcp client not started")
+	}
+	cipher := c.cipher
+	if cipher == "" {
+		cipher = "chacha20-poly1305"
+	}
+	fc, err := faketcp.DialClientOnMux(ctx, c.fakeState.mux, faketcp.ClientConfig{
+		Env:               c.fakeState.env,
+		ServerIP:          c.fakeState.serverIP,
+		ServerPort:        c.addr.Port,
+		PSK:               []byte(c.psk),
+		Cipher:            cipher,
+		TLS:               crypto.TLSOptions{Enabled: true, SNI: c.serverName},
+		VerifyChecksum:    true,
+		KeepaliveInterval: fakeTCPKeepalive,
+		HandshakeTimeout:  fakeTCPTimeout,
+	})
+	if err != nil {
+		return nil, err
+	}
+	ftLink := newFakeTCPClientLink(fc)
+	tr, err := newSession(ftLink, true, c.fec, c.cc)
+	if err != nil {
+		_ = ftLink.Close()
+		return nil, err
+	}
+	return newPacketConnWithAddr(c.ctx, fc.LocalAddr(), tr), nil
 }
