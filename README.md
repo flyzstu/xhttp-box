@@ -100,6 +100,8 @@ service explicitly. No `sing-box` compatibility alias is installed.
 
 ## Documentation
 
+- [UDPX 入站中文配置参考](docs/configuration/inbound/udpx.zh.md)
+- [UDPX 出站中文配置参考](docs/configuration/outbound/udpx.zh.md)
 - [XHTTP configuration reference](docs/configuration/shared/v2ray-transport.md#xhttp)
 - [XHTTP 中文配置参考](docs/configuration/shared/v2ray-transport.zh.md#xhttp)
 - [XMUX benchmark guide](docs/manual/misc/xhttp-xmux-benchmark.md)
