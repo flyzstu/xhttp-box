@@ -49,6 +49,7 @@ func newRouteWithCC(id uint16, ccName string) *route {
 
 type experiment struct {
 	ccName            string
+	zeroRTTOpen       bool
 	current           *route
 	routes            map[uint16]*route
 	active            []*route
@@ -65,6 +66,7 @@ type Experiment interface {
 	ApplyPath(PathEvent) error
 	SetActivePaths(count int) error
 	SetCC(name string) error
+	SetZeroRTTOpen(enabled bool) error
 }
 
 func NewM2(client bool, link contract.PacketIO, clock contract.Clock) Experiment {
@@ -84,6 +86,15 @@ func (s *session) SetFEC(k, r byte) error {
 	})
 }
 func (s *session) ApplyPath(e PathEvent) error { return s.configure(func() error { return s.move(e) }) }
+
+// SetZeroRTTOpen enables 0-RTT stream opening so OpenStream returns
+// immediately and pipelines STREAM data right behind the OPEN control frame.
+func (s *session) SetZeroRTTOpen(enabled bool) error {
+	return s.configure(func() error {
+		s.m2.zeroRTTOpen = enabled
+		return nil
+	})
+}
 
 // SetCC selects the per-path congestion controller ("cubic", "bbr", or "brutal").
 func (s *session) SetCC(name string) error {

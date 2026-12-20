@@ -1117,6 +1117,14 @@ func (s *session) handleOpen(req *request) {
 	o := &op{kind: opOpen, streamID: id, seq: s.nextOpSeq, body: &wire.OpenBody{ID: id}}
 	s.nextOpSeq++
 	s.ops = append(s.ops, o)
+	if s.m2 != nil && s.m2.zeroRTTOpen {
+		// 0-RTT stream open: return immediately so the target header and
+		// first request payload pipeline right behind the OPEN control frame.
+		st.wakeWrite()
+		s.roundRobin = append(s.roundRobin, st)
+		req.respond(openResult{stream: st})
+		return
+	}
 	s.pendingOpens[id] = &openState{req: req, id: id, op: o, stream: st}
 }
 

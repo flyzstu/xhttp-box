@@ -304,6 +304,7 @@ func (c *client) dialFakeTCPSession(ctx context.Context) (*pooledSession, error)
 		_ = ftLink.Close()
 		return nil, err
 	}
+	_ = tr.SetZeroRTTOpen(true)
 	return &pooledSession{
 		tr:      tr,
 		stripes: 1,
