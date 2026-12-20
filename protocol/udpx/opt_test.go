@@ -502,3 +502,202 @@ func TestHopLoopBackground(t *testing.T) {
 	c.closePool()
 	require.Eventually(t, func() bool { return cd.open.Load() == 0 }, 5*time.Second, 10*time.Millisecond)
 }
+
+func TestParseServerPorts(t *testing.T) {
+	spans, err := parseServerPorts("")
+	require.NoError(t, err)
+	require.Nil(t, spans)
+
+	spans, err = parseServerPorts("58443, 58450-58460")
+	require.NoError(t, err)
+	require.Equal(t, []portSpan{{58443, 58443}, {58450, 58460}}, spans)
+
+	for _, bad := range []string{"0", "65536", "500-400", "abc", "58443,,58444"} {
+		_, err = parseServerPorts(bad)
+		require.Error(t, err, bad)
+	}
+}
+
+// startUDPPortRedirect simulates iptables REDIRECT from an external UDP port
+// to the single QUIC server listener, preserving per-client NAT return mapping.
+func startUDPPortRedirect(t *testing.T, target net.Addr) (uint16, *atomic.Int64) {
+	t.Helper()
+	front, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	hits := &atomic.Int64{}
+	var mu sync.Mutex
+	peers := make(map[string]net.PacketConn)
+	t.Cleanup(func() {
+		front.Close()
+		mu.Lock()
+		for _, bc := range peers {
+			bc.Close()
+		}
+		mu.Unlock()
+	})
+	go func() {
+		buf := make([]byte, 64*1024)
+		for {
+			n, cliAddr, err := front.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			hits.Add(1)
+			key := cliAddr.String()
+			mu.Lock()
+			bc, ok := peers[key]
+			if !ok {
+				bc, err = net.ListenPacket("udp4", "127.0.0.1:0")
+				if err != nil {
+					mu.Unlock()
+					continue
+				}
+				peers[key] = bc
+				go func(bc net.PacketConn, dst net.Addr) {
+					rbuf := make([]byte, 64*1024)
+					for {
+						rn, _, rerr := bc.ReadFrom(rbuf)
+						if rerr != nil {
+							return
+						}
+						_, _ = front.WriteTo(rbuf[:rn], dst)
+					}
+				}(bc, cliAddr)
+			}
+			mu.Unlock()
+			_, _ = bc.WriteTo(buf[:n], target)
+		}
+	}()
+	return uint16(front.LocalAddr().(*net.UDPAddr).Port), hits
+}
+
+func TestDestinationPortHopping(t *testing.T) {
+	oldGrace := socketRetireGrace
+	socketRetireGrace = 50 * time.Millisecond
+	t.Cleanup(func() { socketRetireGrace = oldGrace })
+
+	sec := credentials(t)
+	srv := newUDPXServer(t, sec)
+	p1, h1 := startUDPPortRedirect(t, srv.pc.LocalAddr())
+	p2, h2 := startUDPPortRedirect(t, srv.pc.LocalAddr())
+	p3, h3 := startUDPPortRedirect(t, srv.pc.LocalAddr())
+	spans, err := parseServerPorts(fmt.Sprintf("%d,%d,%d", p1, p2, p3))
+	require.NoError(t, err)
+
+	clientCtx, clientCancel := context.WithCancel(t.Context())
+	c := newUDPXClient(t, clientCtx, sec, srv.pc.LocalAddr(), func(c *client) {
+		c.poolSize = 1
+		c.serverPorts = spans
+	})
+	t.Cleanup(func() {
+		clientCancel()
+		c.closePool()
+	})
+	dst := M.ParseSocksaddr("example.org:443")
+	conn, err := c.DialContext(clientCtx, "tcp", dst)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	var q *quic.Conn
+	var p *paths
+	c.active.Range(func(k, v any) bool {
+		q = k.(*quic.Conn)
+		p = v.(*paths)
+		return false
+	})
+	require.NotNil(t, q)
+	require.NotNil(t, p)
+
+	seenRemote := map[uint16]struct{}{p.hop.currentRemotePort(): {}}
+	for i := range 6 {
+		require.NoError(t, c.migrate(clientCtx, q, p), "migrate %d", i)
+		seenRemote[p.hop.currentRemotePort()] = struct{}{}
+		require.NoError(t, echoPayload(conn, []byte(fmt.Sprintf("dst-hop-%d", i)), 10*time.Second))
+	}
+	require.GreaterOrEqual(t, len(seenRemote), 2, "must hop across multiple server destination ports")
+	hitPorts := 0
+	for _, h := range []*atomic.Int64{h1, h2, h3} {
+		if h.Load() > 0 {
+			hitPorts++
+		}
+	}
+	require.GreaterOrEqual(t, hitPorts, 2, "packets must traverse multiple server destination ports")
+}
+
+func TestMakeBeforeBreakStripeRotation(t *testing.T) {
+	oldGrace := stripeDrainGrace
+	stripeDrainGrace = 80 * time.Millisecond
+	t.Cleanup(func() { stripeDrainGrace = oldGrace })
+
+	sec := credentials(t)
+	srv := newUDPXServer(t, sec)
+	p1, h1 := startUDPPortRedirect(t, srv.pc.LocalAddr())
+	p2, h2 := startUDPPortRedirect(t, srv.pc.LocalAddr())
+	p3, h3 := startUDPPortRedirect(t, srv.pc.LocalAddr())
+	spans, err := parseServerPorts(fmt.Sprintf("%d,%d,%d", p1, p2, p3))
+	require.NoError(t, err)
+
+	clientCtx, clientCancel := context.WithCancel(t.Context())
+	cd := &countingDialer{base: N.SystemDialer}
+	c := newUDPXClient(t, clientCtx, sec, srv.pc.LocalAddr(), func(c *client) {
+		c.dial = cd
+		c.poolSize = 1
+		c.maxStreams = 32
+		c.stripes = 3
+		c.serverPorts = spans
+	})
+	t.Cleanup(func() {
+		clientCancel()
+		c.closePool()
+	})
+	dst := M.ParseSocksaddr("example.org:443")
+	conn, err := c.DialContext(clientCtx, "tcp", dst)
+	require.NoError(t, err)
+
+	c.poolMu.Lock()
+	require.Len(t, c.pool, 1)
+	ps := c.pool[0]
+	c.poolMu.Unlock()
+	require.NotNil(t, ps.ml)
+	require.Equal(t, 3, ps.stripes)
+
+	seenRemote := make(map[uint16]struct{})
+	collectRemote := func() {
+		ps.qsMu.Lock()
+		qs := append([]*quic.Conn(nil), ps.qs...)
+		ps.qsMu.Unlock()
+		for _, q := range qs {
+			if v, ok := c.active.Load(q); ok {
+				seenRemote[v.(*paths).hop.currentRemotePort()] = struct{}{}
+			}
+		}
+	}
+	collectRemote()
+	for i := range 6 {
+		require.NoError(t, c.rotateStripe(clientCtx, ps, i%3), "rotate %d", i)
+		collectRemote()
+		require.NoError(t, echoPayload(conn, []byte(fmt.Sprintf("mbb-%d", i)), 10*time.Second), "echo %d", i)
+	}
+	require.GreaterOrEqual(t, len(seenRemote), 2, "must rotate across multiple destination ports")
+	hitPorts := 0
+	for _, h := range []*atomic.Int64{h1, h2, h3} {
+		if h.Load() > 0 {
+			hitPorts++
+		}
+	}
+	require.GreaterOrEqual(t, hitPorts, 2, "packets must traverse multiple server destination ports")
+
+	require.Eventually(t, func() bool { return cd.open.Load() == 3 }, 5*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool {
+		ps.ml.mu.Lock()
+		n := len(ps.ml.conns)
+		ps.ml.mu.Unlock()
+		return n == 3
+	}, 5*time.Second, 10*time.Millisecond)
+
+	require.NoError(t, conn.Close())
+	clientCancel()
+	c.closePool()
+	require.Eventually(t, func() bool { return srv.srv.stripeGroupCount() == 0 }, 5*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return cd.open.Load() == 0 }, 5*time.Second, 10*time.Millisecond)
+}

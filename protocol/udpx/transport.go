@@ -44,6 +44,8 @@ type Security struct {
 	// By default it is disabled so congestion control and pacing are owned by
 	// the inner UDPX session only.
 	OuterCC bool `json:"outer_cc,omitempty"`
+	// CC selects the inner congestion controller ("cubic" or "bbr").
+	CC string `json:"cc,omitempty"`
 }
 
 func (o Security) config(server bool, name string) (*tls.Config, error) {
@@ -165,14 +167,18 @@ type multiLink struct {
 }
 
 type multiConn struct {
-	q      *quic.Conn
-	path   uint16
-	closed atomic.Bool
-	sent   atomic.Uint64
-	recv   atomic.Uint64
+	q          *quic.Conn
+	path       uint16
+	closed     atomic.Bool
+	draining   atomic.Bool
+	drainTimer *time.Timer
+	sent       atomic.Uint64
+	recv       atomic.Uint64
 }
 
 const multiLinkInbox = 256
+
+var stripeDrainGrace = 5 * time.Second
 
 func newMultiLink() *multiLink {
 	ctx, cancel := context.WithCancelCause(context.Background())
@@ -197,6 +203,51 @@ func (ml *multiLink) attach(q *quic.Conn, path uint16) bool {
 	ml.mu.Unlock()
 	go ml.readLoop(mc)
 	return true
+}
+
+func (ml *multiLink) replace(q *quic.Conn, path uint16, grace time.Duration) bool {
+	mc := &multiConn{q: q, path: path}
+	ml.mu.Lock()
+	if ml.closed {
+		ml.mu.Unlock()
+		q.CloseWithError(0, "")
+		return false
+	}
+	var replaced []*multiConn
+	for _, old := range ml.conns {
+		if old.path == path && !old.closed.Load() {
+			old.draining.Store(true)
+			replaced = append(replaced, old)
+		}
+	}
+	ml.conns = append(ml.conns, mc)
+	for _, old := range replaced {
+		if old.drainTimer != nil {
+			old.drainTimer.Stop()
+		}
+		old := old
+		old.drainTimer = time.AfterFunc(grace, func() { ml.expireConn(old) })
+	}
+	ml.wg.Add(1)
+	ml.mu.Unlock()
+	go ml.readLoop(mc)
+	return true
+}
+
+func (ml *multiLink) expireConn(mc *multiConn) {
+	if mc.closed.CompareAndSwap(false, true) {
+		mc.q.CloseWithError(0, "")
+	}
+	ml.mu.Lock()
+	for i, c := range ml.conns {
+		if c == mc {
+			ml.conns = append(ml.conns[:i], ml.conns[i+1:]...)
+			break
+		}
+	}
+	mc.drainTimer = nil
+	ml.mu.Unlock()
+	ml.connGone()
 }
 
 func (ml *multiLink) readLoop(mc *multiConn) {
@@ -265,7 +316,7 @@ func (ml *multiLink) Send(ctx context.Context, pkt contract.Packet) error {
 	var preferred *multiConn
 	conns := make([]*multiConn, 0, len(ml.conns))
 	for _, mc := range ml.conns {
-		if mc.closed.Load() || mc.q.Context().Err() != nil {
+		if mc.closed.Load() || mc.draining.Load() || mc.q.Context().Err() != nil {
 			continue
 		}
 		if mc.path == pkt.Path && preferred == nil {
@@ -290,7 +341,7 @@ func (ml *multiLink) Send(ctx context.Context, pkt contract.Packet) error {
 	}
 	var lastErr error
 	for _, mc := range order {
-		if mc.closed.Load() || mc.q.Context().Err() != nil {
+		if mc.closed.Load() || mc.draining.Load() || mc.q.Context().Err() != nil {
 			continue
 		}
 		err := (link{mc.q}).Send(ctx, pkt)
@@ -334,6 +385,12 @@ func (ml *multiLink) Close() error {
 	ml.shutdown(net.ErrClosed)
 	ml.mu.Lock()
 	conns := append([]*multiConn(nil), ml.conns...)
+	for _, mc := range ml.conns {
+		if mc.drainTimer != nil {
+			mc.drainTimer.Stop()
+			mc.drainTimer = nil
+		}
+	}
 	ml.mu.Unlock()
 	for _, mc := range conns {
 		if mc.closed.CompareAndSwap(false, true) {
@@ -511,8 +568,14 @@ func serverHandshake(ctx context.Context, q *quic.Conn) (handshakeInfo, error) {
 	return info, nil
 }
 
-func newSession(io contract.PacketIO, client bool, fec bool) (session.Experiment, error) {
+func newSession(io contract.PacketIO, client bool, fec bool, cc string) (session.Experiment, error) {
 	tr := session.NewM2(client, io, clock{})
+	if cc != "" {
+		if err := tr.SetCC(cc); err != nil {
+			tr.Close()
+			return nil, err
+		}
+	}
 	if !fec {
 		if err := tr.SetFEC(0, 0); err != nil {
 			tr.Close()

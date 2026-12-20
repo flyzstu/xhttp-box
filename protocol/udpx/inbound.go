@@ -36,6 +36,7 @@ type server struct {
 	cfg      *tls.Config
 	fec      bool
 	outerCC  bool
+	cc       string
 
 	stripeMu     sync.Mutex
 	stripeGroups map[[16]byte]*stripeGroup
@@ -52,7 +53,7 @@ func RegisterInbound(r *inbound.Registry) {
 		if err != nil {
 			return nil, err
 		}
-		return &server{Adapter: inbound.NewAdapter(Type, tag), ctx: ctx, router: router, cfg: cfg, fec: o.FEC, outerCC: o.OuterCC, listener: listener.New(listener.Options{Context: ctx, Logger: logger, Listen: o.ListenOptions})}, nil
+		return &server{Adapter: inbound.NewAdapter(Type, tag), ctx: ctx, router: router, cfg: cfg, fec: o.FEC, outerCC: o.OuterCC, cc: o.CC, listener: listener.New(listener.Options{Context: ctx, Logger: logger, Listen: o.ListenOptions})}, nil
 	})
 }
 func (s *server) Start(stage adapter.StartStage, scope *adapter.Scope) error {
@@ -92,7 +93,7 @@ func (s *server) serve(q *quic.Conn) {
 	ctx := log.ContextWithNewID(s.ctx)
 	md := adapter.InboundContext{Inbound: s.Tag(), InboundType: Type, Source: M.SocksaddrFromNet(q.RemoteAddr())}
 	if q.ConnectionState().TLS.NegotiatedProtocol == udpALPN {
-		tr, err := newSession(link{q}, false, s.fec)
+		tr, err := newSession(link{q}, false, s.fec, s.cc)
 		if err != nil {
 			q.CloseWithError(1, "setup failed")
 			return
@@ -112,7 +113,7 @@ func (s *server) serve(q *quic.Conn) {
 		return
 	}
 	if info.stripeTotal <= 1 {
-		tr, err := newSession(link{q}, false, s.fec)
+		tr, err := newSession(link{q}, false, s.fec, s.cc)
 		if err != nil {
 			q.CloseWithError(1, "setup failed")
 			return
@@ -155,11 +156,11 @@ func (s *server) attachStripe(q *quic.Conn, info handshakeInfo, ctx context.Cont
 	group := s.stripeGroups[info.sessionID]
 	s.stripeMu.Unlock()
 	if group != nil {
-		group.ml.attach(q, uint16(info.stripeIndex))
+		group.ml.replace(q, uint16(info.stripeIndex), stripeDrainGrace)
 		return
 	}
 	ml := newMultiLink()
-	tr, err := newSession(ml, false, s.fec)
+	tr, err := newSession(ml, false, s.fec, s.cc)
 	if err != nil {
 		ml.Close()
 		q.CloseWithError(1, "setup failed")
@@ -181,7 +182,7 @@ func (s *server) attachStripe(q *quic.Conn, info handshakeInfo, ctx context.Cont
 		s.stripeMu.Unlock()
 		tr.Close()
 		ml.Close()
-		existing.ml.attach(q, uint16(info.stripeIndex))
+		existing.ml.replace(q, uint16(info.stripeIndex), stripeDrainGrace)
 		return
 	}
 	s.stripeGroups[info.sessionID] = group

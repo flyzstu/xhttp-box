@@ -31,10 +31,21 @@ type route struct {
 }
 
 func newRoute(id uint16) *route {
-	return &route{id: id, cc: newCubic(), srtt: initialSRTT, variance: initialRTTVar}
+	return newRouteWithCC(id, "")
+}
+
+func newRouteWithCC(id uint16, ccName string) *route {
+	var cc contract.CongestionControl
+	if ccName == "bbr" {
+		cc = newBBR()
+	} else {
+		cc = newCubic()
+	}
+	return &route{id: id, cc: cc, srtt: initialSRTT, variance: initialRTTVar}
 }
 
 type experiment struct {
+	ccName            string
 	current           *route
 	routes            map[uint16]*route
 	active            []*route
@@ -50,6 +61,7 @@ type Experiment interface {
 	SetFEC(k, r byte) error
 	ApplyPath(PathEvent) error
 	SetActivePaths(count int) error
+	SetCC(name string) error
 }
 
 func NewM2(client bool, link contract.PacketIO, clock contract.Clock) Experiment {
@@ -70,6 +82,29 @@ func (s *session) SetFEC(k, r byte) error {
 }
 func (s *session) ApplyPath(e PathEvent) error { return s.configure(func() error { return s.move(e) }) }
 
+// SetCC selects the per-path congestion controller ("cubic" or "bbr").
+func (s *session) SetCC(name string) error {
+	return s.configure(func() error {
+		switch name {
+		case "", "cubic", "bbr":
+		default:
+			return wire.ErrMalformed
+		}
+		s.m2.ccName = name
+		for _, p := range s.m2.routes {
+			if name == "bbr" {
+				p.cc = newBBR()
+			} else {
+				p.cc = newCubic()
+			}
+		}
+		if s.m2.current != nil {
+			s.cc = s.m2.current.cc
+		}
+		return nil
+	})
+}
+
 // SetActivePaths configures the set of concurrent paths used to schedule
 // outbound packets. Each path owns independent congestion control, RTT and
 // loss-detection state. count must be in 1..8; count == 1 keeps the single
@@ -85,7 +120,7 @@ func (s *session) SetActivePaths(count int) error {
 			id := uint16(i)
 			p := m.routes[id]
 			if p == nil {
-				p = newRoute(id)
+				p = newRouteWithCC(id, m.ccName)
 				m.routes[id] = p
 				m.used[id/64] |= uint64(1) << (id % 64)
 			}
