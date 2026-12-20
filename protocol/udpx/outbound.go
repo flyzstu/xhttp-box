@@ -680,6 +680,9 @@ func (p *paths) retiredCount() int  { return p.hop.retiredCount() }
 func (p *paths) activeAddr() string { return p.hop.activeAddr() }
 
 func (c *client) dialQUIC(ctx context.Context, alpn string, excludePort ...uint16) (*quic.Conn, *paths, error) {
+	if c.cfg == nil {
+		return nil, nil, errors.New("udpx: QUIC dial attempted without TLS config (faketcp mode?)")
+	}
 	ctx, cancel := context.WithTimeout(ctx, setupTimeout)
 	defer cancel()
 	stop := context.AfterFunc(c.ctx, cancel)
