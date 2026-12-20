@@ -246,7 +246,7 @@ Sniffed client type, see [Protocol Sniff](/configuration/route/sniff/) for detai
 
     Since sing-box 1.13.0, you can match ICMP echo (ping) requests via the new `icmp` network.
     
-    Such traffic originates from `TUN`, `WireGuard`, and `Tailscale` inbounds and can be routed to `Direct`, `WireGuard`, and `Tailscale` outbounds.
+    Such traffic originates from `TUN` and `WireGuard` inbounds and can be routed to `Direct` and `WireGuard` outbounds.
 
 Match network type.
 

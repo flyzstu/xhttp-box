@@ -17,7 +17,7 @@ Pre-match is rule matching that runs before the connection is established.
 
 ### How it works
 
-When an L3 inbound (TUN, WireGuard, or Tailscale) receives a connection request, the connection has not yet been established:
+When an L3 inbound (TUN or WireGuard) receives a connection request, the connection has not yet been established:
 for TCP connections no connection data is available, while for UDP connections only the first packet is available.
 In this phase, sing-box runs the routing rules in pre-match mode.
 
@@ -43,8 +43,8 @@ without going through L3 to L4 translation.
 
 Supported targets:
 
-- ICMP connections: Direct and Bridge outbounds, and WireGuard / Tailscale endpoints.
-- TCP and UDP connections: Bridge outbounds, and WireGuard / Tailscale endpoints.
+- ICMP connections: Direct outbound and WireGuard endpoint.
+- TCP and UDP connections: WireGuard endpoint.
 
 L3 forwarding also applies when no rule matches and the default outbound is a supported
 target; for outbound groups, the currently selected outbound is used.

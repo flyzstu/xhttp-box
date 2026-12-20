@@ -32,7 +32,6 @@ The jailbroken version of SFI: requires rootless or roothide iOS 15.0+
 
 Additional features:
 
-* It can run a [Tailscale SSH server](/configuration/endpoint/tailscale/#ssh_server) on the device.
 * [Process matching](/configuration/route/rule/#process_name) (`process_name`, `process_path`, `user`, and so on) works in route and DNS rules.
 
 ## :material-file-download: Download (macOS standalone version)

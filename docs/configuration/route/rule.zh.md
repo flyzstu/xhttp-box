@@ -244,7 +244,7 @@ icon: material/new-box
 
     自 sing-box 1.13.0 起，您可以通过新的 `icmp` 网络匹配 ICMP 回显（ping）请求。
 
-    此类流量源自 `TUN`、`WireGuard` 和 `Tailscale` 入站，并可路由至 `Direct`、`WireGuard` 和 `Tailscale` 出站。
+    此类流量源自 `TUN` 和 `WireGuard` 入站，并可路由至 `Direct` 和 `WireGuard` 出站。
 
 匹配网络类型。
 
