@@ -60,6 +60,9 @@ type stripeGroup struct {
 
 func RegisterInbound(r *inbound.Registry) {
 	inbound.Register[InboundOptions](r, Type, func(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, o InboundOptions) (adapter.Inbound, error) {
+		if err := validateTransport(o.Transport); err != nil {
+			return nil, err
+		}
 		var cfg *tls.Config
 		if o.Transport != "faketcp" {
 			var err error

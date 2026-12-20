@@ -271,6 +271,9 @@ func (ps *pooledSession) close() {
 
 func RegisterOutbound(r *outbound.Registry) {
 	outbound.Register[OutboundOptions](r, Type, func(ctx context.Context, _ adapter.Router, _ log.ContextLogger, tag string, o OutboundOptions) (adapter.Outbound, error) {
+		if err := validateTransport(o.Transport); err != nil {
+			return nil, err
+		}
 		var cfg *tls.Config
 		if o.Transport != "faketcp" {
 			var err error

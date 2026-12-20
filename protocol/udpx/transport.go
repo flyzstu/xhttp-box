@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -54,6 +55,15 @@ type Security struct {
 	LocalIP     string   `json:"local_ip,omitempty"`
 	GatewayMAC  string   `json:"gateway_mac,omitempty"`
 	ServerNames []string `json:"server_names,omitempty"`
+}
+
+func validateTransport(transport string) error {
+	switch transport {
+	case "", "quic", "faketcp":
+		return nil
+	default:
+		return fmt.Errorf("udpx: invalid transport %q (expected \"quic\" or \"faketcp\")", transport)
+	}
 }
 
 func (o Security) config(server bool, name string) (*tls.Config, error) {
