@@ -60,7 +60,6 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 			HTTP1:         serveHTTP1,
 			HTTP2:         serveHTTP2,
 			HTTP2Options:  options.HTTP2Options,
-			UDP:           true,
 		}),
 		http3:       serveHTTP3,
 		quicOptions: options.HTTP3Options,
@@ -122,7 +121,7 @@ func (h *Inbound) startHTTP3(scope *adapter.Scope) error {
 	var metadata adapter.InboundContext
 	//nolint:staticcheck
 	metadata.InboundDetour = h.listener.ListenOptions().Detour
-	http3Server, err := h.server.ListenHTTP3(h.ctx, h.logger, h.listener, adapter.NewUpstreamHandler(metadata, h.newUserConnection, h.streamUserPacketConnection), h.tlsConfig, h.quicOptions)
+	http3Server, err := h.server.ListenHTTP3(h.ctx, h.logger, h.listener, adapter.NewUpstreamHandler(metadata, h.newUserConnection, nil), h.tlsConfig, h.quicOptions)
 	if err != nil {
 		return err
 	}
@@ -140,7 +139,7 @@ func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
 		}
 		conn = tlsConn
 	}
-	h.server.ServeConnection(ctx, conn, http.NewReader(conn), adapter.NewUpstreamHandler(metadata, h.newUserConnection, h.streamUserPacketConnection), metadata.Source, onClose)
+	h.server.ServeConnection(ctx, conn, http.NewReader(conn), adapter.NewUpstreamHandler(metadata, h.newUserConnection, nil), metadata.Source, onClose)
 }
 
 func (h *Inbound) newUserConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
@@ -155,18 +154,4 @@ func (h *Inbound) newUserConnection(ctx context.Context, conn net.Conn, metadata
 	metadata.User = user
 	h.logger.InfoContext(ctx, "[", user, "] inbound connection to ", metadata.Destination)
 	h.router.RouteConnectionEx(ctx, conn, metadata, onClose)
-}
-
-func (h *Inbound) streamUserPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	metadata.Inbound = h.Tag()
-	metadata.InboundType = h.Type()
-	user, loaded := auth.UserFromContext[string](ctx)
-	if !loaded {
-		h.logger.InfoContext(ctx, "inbound packet connection to ", metadata.Destination)
-		h.router.RoutePacketConnectionEx(ctx, conn, metadata, onClose)
-		return
-	}
-	metadata.User = user
-	h.logger.InfoContext(ctx, "[", user, "] inbound packet connection to ", metadata.Destination)
-	h.router.RoutePacketConnectionEx(ctx, conn, metadata, onClose)
 }

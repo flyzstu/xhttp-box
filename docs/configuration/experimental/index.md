@@ -11,6 +11,7 @@
 {
   "experimental": {
     "cache_file": {},
+    "fakeip_redis": {},
     "clash_api": {},
     "v2ray_api": {}
   }
@@ -19,8 +20,9 @@
 
 ### Fields
 
-| Key          | Format                     |
-|--------------|----------------------------|
-| `cache_file` | [Cache File](./cache-file/) |
-| `clash_api`  | [Clash API](./clash-api/)   |
-| `v2ray_api`  | [V2Ray API](./v2ray-api/)   |
+| Key            | Format                           |
+|----------------|----------------------------------|
+| `cache_file`   | [Cache File](./cache-file/)       |
+| `fakeip_redis` | [FakeIP Redis Store](./fakeip-redis/) |
+| `clash_api`    | [Clash API](./clash-api/)         |
+| `v2ray_api`    | [V2Ray API](./v2ray-api/)         |

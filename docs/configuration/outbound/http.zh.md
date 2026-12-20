@@ -1,5 +1,7 @@
 `http` 出站是一个 HTTP CONNECT 代理客户端
 
+HTTP 代理支持 TCP 隧道，不支持 CONNECT-UDP。
+
 ### 结构
 
 ```json

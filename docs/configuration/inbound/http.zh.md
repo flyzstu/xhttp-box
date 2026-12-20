@@ -1,3 +1,5 @@
+HTTP 代理支持 TCP 隧道，不支持 CONNECT-UDP。
+
 ### 结构
 
 ```json

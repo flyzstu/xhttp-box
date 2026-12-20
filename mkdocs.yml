@@ -75,11 +75,9 @@ nav:
       - Proxy Protocol:
           - Shadowsocks: manual/proxy-protocol/shadowsocks.md
           - Trojan: manual/proxy-protocol/trojan.md
-          - Hysteria 2: manual/proxy-protocol/hysteria2.md
       - Misc:
           - TunnelVision: manual/misc/tunnelvision.md
           - AnyTLS client metadata: manual/misc/anytls-client-metadata.md
-          - MASQUE deployment notes: manual/misc/masque-deployment.md
   - Configuration:
       - configuration/index.md
       - JSON Schema: configuration/schema.md
@@ -122,6 +120,7 @@ nav:
       - Experimental:
           - configuration/experimental/index.md
           - Cache File: configuration/experimental/cache-file.md
+          - FakeIP Redis Store: configuration/experimental/fakeip-redis.md
           - Clash API: configuration/experimental/clash-api.md
           - V2Ray API: configuration/experimental/v2ray-api.md
       - Shared:
@@ -160,11 +159,9 @@ nav:
           - Shadowsocks: configuration/inbound/shadowsocks.md
           - VMess: configuration/inbound/vmess.md
           - Trojan: configuration/inbound/trojan.md
-          - Hysteria: configuration/inbound/hysteria.md
           - ShadowTLS: configuration/inbound/shadowtls.md
           - VLESS: configuration/inbound/vless.md
           - TUIC: configuration/inbound/tuic.md
-          - Hysteria2: configuration/inbound/hysteria2.md
           - AnyTLS: configuration/inbound/anytls.md
           - Tun: configuration/inbound/tun.md
           - Redirect: configuration/inbound/redirect.md
@@ -180,11 +177,9 @@ nav:
           - VMess: configuration/outbound/vmess.md
           - Trojan: configuration/outbound/trojan.md
           - WireGuard: configuration/outbound/wireguard.md
-          - Hysteria: configuration/outbound/hysteria.md
           - ShadowTLS: configuration/outbound/shadowtls.md
           - VLESS: configuration/outbound/vless.md
           - TUIC: configuration/outbound/tuic.md
-          - Hysteria2: configuration/outbound/hysteria2.md
           - AnyTLS: configuration/outbound/anytls.md
           - DNS: configuration/outbound/dns.md
           - Selector: configuration/outbound/selector.md
@@ -195,9 +190,6 @@ nav:
           - sing-box API: configuration/service/api.md
           - Resolved: configuration/service/resolved.md
           - SSM API: configuration/service/ssm-api.md
-          - CCM: configuration/service/ccm.md
-          - OCM: configuration/service/ocm.md
-          - Hysteria Realm: configuration/service/hysteria-realm.md
           - USB/IP Server: configuration/service/usbip-server.md
           - USB/IP Client: configuration/service/usbip-client.md
 markdown_extensions:

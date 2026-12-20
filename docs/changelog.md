@@ -192,15 +192,15 @@ supplied at runtime through the API service by the graphical clients or the
 
 **10**:
 
-The new [Hysteria Realm service](/configuration/service/hysteria-realm/)
+The new Hysteria Realm service
 is a rendezvous service for Hysteria2 NAT traversal. Hysteria2 servers behind
 NAT register on the realm via the new
-[`realm`](/configuration/inbound/hysteria2/#realm) inbound field, and clients
+`realm` inbound field, and clients
 connect to them through the realm via the new
-[`realm`](/configuration/outbound/hysteria2/#realm) outbound field.
-[`realm.ip_version`](/configuration/outbound/hysteria2/#realmip_version)
+`realm` outbound field.
+`realm.ip_version`
 restricts realm connections to a single IP version, and
-[`realm.port_mapping`](/configuration/outbound/hysteria2/#realmport_mapping)
+`realm.port_mapping`
 maintains a UDP port mapping on the local gateway via UPnP or NAT-PMP.
 
 **11**:
@@ -209,14 +209,14 @@ Hysteria2 client connections now parrot Chrome's QUIC handshake by default,
 making the traffic harder to identify by handshake fingerprinting. Since
 Chrome does not declare support for Ed25519, servers using Ed25519
 certificates will fail the handshake; see
-[disable_chrome_parrot](/configuration/outbound/hysteria2/#disable_chrome_parrot).
+disable_chrome_parrot.
 
-Also adds [`bbr_profile`](/configuration/outbound/hysteria2/#bbr_profile),
-[`hop_interval_max`](/configuration/outbound/hysteria2/#hop_interval_max),
+Also adds `bbr_profile`,
+`hop_interval_max`,
 and `gecko` as a new QUIC traffic obfuscation type alongside `salamander`, with
 configurable
-[`min_packet_size`](/configuration/inbound/hysteria2/#obfsmin_packet_size) and
-[`max_packet_size`](/configuration/inbound/hysteria2/#obfsmax_packet_size).
+`min_packet_size` and
+`max_packet_size`.
 
 **12**:
 
@@ -370,8 +370,8 @@ deprecated and will be removed in sing-box 1.16.0, together with the legacy
 
 [HTTP/2](/configuration/shared/http2/) and
 [QUIC](/configuration/shared/quic/) parameters are now shared across
-QUIC-based outbounds ([Hysteria](/configuration/outbound/hysteria/),
-[Hysteria2](/configuration/outbound/hysteria2/),
+QUIC-based outbounds (Hysteria,
+Hysteria2,
 [TUIC](/configuration/outbound/tuic/)) and HTTP clients running HTTP/2
 or HTTP/3.
 
@@ -566,7 +566,7 @@ Hysteria2 client connections now parrot Chrome's QUIC handshake by default,
 making the traffic harder to identify by handshake fingerprinting. Since
 Chrome does not declare support for Ed25519, servers using Ed25519
 certificates will fail the handshake; see
-[disable_chrome_parrot](/configuration/outbound/hysteria2/#disable_chrome_parrot).
+disable_chrome_parrot.
 
 #### 1.14.0-beta.5
 
@@ -831,13 +831,13 @@ addresses that cannot be routed.
 
 **3**:
 
-The new [`realm.ip_version`](/configuration/outbound/hysteria2/#realmip_version)
+The new `realm.ip_version`
 inbound and outbound field restricts realm connections (STUN, hole punching,
 and the resulting QUIC path) to a single IP version.
 
 **4**:
 
-The new [`realm.port_mapping`](/configuration/outbound/hysteria2/#realmport_mapping)
+The new `realm.port_mapping`
 inbound and outbound field maintains a UDP port mapping on the local gateway
 via UPnP or NAT-PMP, improving hole-punching reliability behind gateways that
 support it.
@@ -1003,12 +1003,12 @@ to `{ "enabled": true }`), or an object that additionally sets
 **1**:
 
 Adds `gecko` as a new QUIC traffic obfuscation type for
-[Hysteria2 inbound](/configuration/inbound/hysteria2/#obfstype) and
-[outbound](/configuration/outbound/hysteria2/#obfstype), alongside the
+Hysteria2 inbound and
+outbound, alongside the
 existing `salamander`. Gecko supports configurable
-[`min_packet_size`](/configuration/inbound/hysteria2/#obfsmin_packet_size)
+`min_packet_size`
 (default 512) and
-[`max_packet_size`](/configuration/inbound/hysteria2/#obfsmax_packet_size)
+`max_packet_size`
 (default 1200) fields.
 
 #### 1.14.0-alpha.25
@@ -1035,12 +1035,12 @@ The `control_http_client` field on
 
 **1**:
 
-The new [Hysteria Realm service](/configuration/service/hysteria-realm/)
+The new Hysteria Realm service
 is a rendezvous service for Hysteria2 NAT traversal. Hysteria2 servers behind
 NAT register on the realm via the new
-[`realm`](/configuration/inbound/hysteria2/#realm) inbound field, and clients
+`realm` inbound field, and clients
 connect to them through the realm via the new
-[`realm`](/configuration/outbound/hysteria2/#realm) outbound field.
+`realm` outbound field.
 
 #### 1.14.0-alpha.21
 
@@ -1210,8 +1210,8 @@ Both engines have platform restrictions documented on each field.
 `connection_receive_window`, `max_concurrent_streams`,
 `initial_packet_size`, `disable_path_mtu_discovery`) are now shared
 across QUIC-based outbounds
-([Hysteria](/configuration/outbound/hysteria/),
-[Hysteria2](/configuration/outbound/hysteria2/),
+(Hysteria,
+Hysteria2,
 [TUIC](/configuration/outbound/tuic/)) and HTTP clients running HTTP/2
 or HTTP/3.
 
@@ -1327,7 +1327,7 @@ See [Cloudflared](/configuration/inbound/cloudflared/).
 
 **1**:
 
-See [Hysteria2 Inbound](/configuration/inbound/hysteria2/#bbr_profile) and [Hysteria2 Outbound](/configuration/outbound/hysteria2/#bbr_profile).
+See Hysteria2 Inbound and Hysteria2 Outbound.
 
 #### 1.13.5
 
@@ -1382,7 +1382,7 @@ from [SagerNet/go](https://github.com/SagerNet/go).
 
 **3**:
 
-See [OCM](/configuration/service/ocm).
+See [OCM](/deprecated/#11410).
 
 #### 1.12.24
 
@@ -1410,7 +1410,7 @@ from [SagerNet/go](https://github.com/SagerNet/go).
 
 **3**:
 
-See [OCM](/configuration/service/ocm).
+See [OCM](/deprecated/#11410).
 
 #### 1.14.0-alpha.1
 
@@ -1589,11 +1589,11 @@ See [Tailscale endpoint](/configuration/endpoint/tailscale/).
 
 CCM (Claude Code Multiplexer) service allows you to access your local Claude Code subscription remotely through custom tokens, eliminating the need for OAuth authentication on remote clients.
 
-See [CCM](/configuration/service/ccm).
+See [CCM](/deprecated/#11410).
 
 **17**:
 
-See [OCM](/configuration/service/ocm).
+See [OCM](/deprecated/#11410).
 
 **18**:
 
@@ -1863,7 +1863,7 @@ Ensure this file is in the same directory as `sing-box.exe` or in a directory li
 
 **4**:
 
-See [OCM](/configuration/service/ocm).
+See [OCM](/deprecated/#11410).
 
 #### 1.13.0-alpha.29
 
@@ -1933,7 +1933,7 @@ only clients on TestFlight will be available (unless you have an Apple Developer
 
 CCM (Claude Code Multiplexer) service allows you to access your local Claude Code subscription remotely through custom tokens, eliminating the need for OAuth authentication on remote clients.
 
-See [CCM](/configuration/service/ccm).
+See [CCM](/deprecated/#11410).
 
 #### 1.13.0-alpha.23
 
@@ -2675,11 +2675,11 @@ See [Rule Action](/configuration/route/rule_action/#udp_timeout).
 
 **12**:
 
-See [Hysteria2](/configuration/inbound/hysteria2/#masquerade).
+See Hysteria2.
 
 **13**:
 
-See [Hysteria2](/configuration/outbound/hysteria2/).
+See Hysteria2.
 
 **14**:
 
@@ -2698,7 +2698,7 @@ When `up_mbps` and `down_mbps` are set, `ignore_client_bandwidth` instead denies
 
 When `up_mbps` and `down_mbps` are set, `ignore_client_bandwidth` instead denies clients from using BBR CC.
 
-See [Hysteria2](/configuration/inbound/hysteria2/#ignore_client_bandwidth).
+See Hysteria2.
 
 #### 1.11.0-beta.17
 
@@ -2707,7 +2707,7 @@ See [Hysteria2](/configuration/inbound/hysteria2/#ignore_client_bandwidth).
 
 **1**:
 
-See [Hysteria2](/configuration/outbound/hysteria2/).
+See Hysteria2.
 
 #### 1.11.0-beta.14
 
@@ -2738,7 +2738,7 @@ See [route_address_set](/configuration/inbound/tun/#route_address_set) and
 
 **1**:
 
-See [Hysteria2](/configuration/inbound/hysteria2/#masquerade).
+See Hysteria2.
 
 #### 1.11.0-alpha.25
 
@@ -4283,7 +4283,7 @@ All inbounds and outbounds are supported, including `Naiveproxy`, `Hysteria[/2]`
 
 **3**:
 
-See [Hysteria2 inbound](/configuration/inbound/hysteria2/) and [Hysteria2 outbound](/configuration/outbound/hysteria2/)
+See Hysteria2 inbound and Hysteria2 outbound
 
 For protocol description, please refer to [https://v2.hysteria.network](https://v2.hysteria.network)
 
@@ -4426,7 +4426,7 @@ Hysteria2 server and client when using `fastOpen=false` or UDP MTU >= 1200.
 
 **1**:
 
-See [Hysteria2 inbound](/configuration/inbound/hysteria2/) and [Hysteria2 outbound](/configuration/outbound/hysteria2/)
+See Hysteria2 inbound and Hysteria2 outbound
 
 For protocol description, please refer to [https://v2.hysteria.network](https://v2.hysteria.network)
 
@@ -5349,7 +5349,7 @@ and [Listen Fields](/configuration/shared/listen#udp_fragment).
 
 ##### 2022/08/19
 
-* Add Hysteria [Inbound](/configuration/inbound/hysteria/) and [Outbund](/configuration/outbound/hysteria/)
+* Add Hysteria Inbound and Outbund
 * Add [ACME TLS certificate issuer](/configuration/shared/tls/)
 * Allow read config from stdin (-c stdin)
 * Update gVisor to 20220815.0

@@ -3,6 +3,7 @@ package option
 import (
 	"context"
 
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/schema"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/json"
@@ -54,7 +55,7 @@ func (h CertificateProvider) DescribeSchema(builder schema.Builder) (*schema.Nod
 		if registry == nil {
 			return nil, E.New("missing certificate provider options registry in context")
 		}
-		return registryUnion(builder, registry, nil, true)
+		return registryUnion(builder, registry, []string{C.TypeTailscale}, true)
 	})
 }
 
@@ -117,7 +118,7 @@ func (o CertificateProviderOptions) DescribeSchema(builder schema.Builder) (*sch
 		if registry == nil {
 			return nil, E.New("missing certificate provider options registry in context")
 		}
-		union, err := registryUnion(builder, registry, nil, false)
+		union, err := registryUnion(builder, registry, []string{C.TypeTailscale}, false)
 		if err != nil {
 			return nil, err
 		}

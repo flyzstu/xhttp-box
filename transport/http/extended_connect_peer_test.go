@@ -80,7 +80,7 @@ func TestExtendedConnectPeerWithoutSupport(t *testing.T) {
 	var tunnels map[string]TunnelHandler
 	if !extendedConnectServerAvailable {
 		tunnels = map[string]TunnelHandler{
-			"connect-udp": tunnelHandlerFunc(func(context.Context, TunnelRequest) {}),
+			"test-tunnel": tunnelHandlerFunc(func(context.Context, TunnelRequest) {}),
 		}
 	}
 	testServer, tlsConfig := newExtendedConnectServer(t, tunnels)
@@ -96,7 +96,7 @@ func TestExtendedConnectPeerWithoutSupport(t *testing.T) {
 		Method: http.MethodConnect,
 		URL:    &url.URL{Scheme: "https", Host: "127.0.0.1:1"},
 		Host:   "127.0.0.1:1",
-		Header: http.Header{":protocol": {"connect-udp"}, "Capsule-Protocol": {"?1"}},
+		Header: http.Header{":protocol": {"test-tunnel"}, "Capsule-Protocol": {"?1"}},
 	}
 	response, err := h2Conn.roundTrip(request)
 	if !extendedConnectServerAvailable {
@@ -118,7 +118,7 @@ func TestExtendedConnectFallback(t *testing.T) {
 		client := newPeerClient(t, address, pool, "example.org", true)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_, err := client.OpenTunnel(ctx, "connect-udp", "/.well-known/masque/udp/127.0.0.1/1/")
+		_, err := client.OpenTunnel(ctx, "test-tunnel", "/test-tunnel/")
 		require.ErrorIs(t, err, errExtendedConnectUnsupported)
 	})
 	t.Run("http1-upgrade", func(t *testing.T) {
@@ -127,7 +127,7 @@ func TestExtendedConnectFallback(t *testing.T) {
 			Logger: logger.NOP(),
 			HTTP1:  true,
 			Tunnels: map[string]TunnelHandler{
-				"connect-udp": tunnelHandlerFunc(func(ctx context.Context, request TunnelRequest) {
+				"test-tunnel": tunnelHandlerFunc(func(ctx context.Context, request TunnelRequest) {
 					if request.Request().ProtoMajor != 1 {
 						request.Reject(http.StatusBadRequest, nil)
 						return
@@ -166,7 +166,7 @@ func TestExtendedConnectFallback(t *testing.T) {
 		defer client.Close()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		conn, err := client.OpenTunnel(ctx, "connect-udp", "/.well-known/masque/udp/127.0.0.1/1/")
+		conn, err := client.OpenTunnel(ctx, "test-tunnel", "/test-tunnel/")
 		require.NoError(t, err)
 		conn.Close()
 		select {
@@ -187,7 +187,7 @@ func TestExtendedConnectRoundTripEcho(t *testing.T) {
 		t.Skip("the peer server cannot advertise SETTINGS_ENABLE_CONNECT_PROTOCOL without the badlinkname build")
 	}
 	testServer, tlsConfig := newExtendedConnectServer(t, map[string]TunnelHandler{
-		"connect-udp": tunnelHandlerFunc(func(_ context.Context, request TunnelRequest) {
+		"test-tunnel": tunnelHandlerFunc(func(_ context.Context, request TunnelRequest) {
 			stream, err := request.Accept()
 			if err != nil {
 				request.Reject(http.StatusInternalServerError, nil)
@@ -198,7 +198,7 @@ func TestExtendedConnectRoundTripEcho(t *testing.T) {
 		}),
 	})
 	client := newExtendedConnectClient(t, testServer.URL, tlsConfig, true)
-	conn, err := client.OpenTunnel(context.Background(), "connect-udp", "/.well-known/masque/udp/127.0.0.1/1/")
+	conn, err := client.OpenTunnel(context.Background(), "test-tunnel", "/test-tunnel/")
 	require.NoError(t, err)
 	defer conn.Close()
 	payload := []byte("extended connect payload")

@@ -22,7 +22,9 @@ func TLSClientHello(ctx context.Context, metadata *adapter.InboundContext, reade
 	var capture bytes.Buffer
 	if sni, outcome := parseClientHelloSNI(reader, &capture); outcome == helloComplete {
 		metadata.Protocol = C.ProtocolTLS
-		metadata.Domain = M.ParseSocksaddrHostPort(sni, 0).Fqdn
+		if domain := M.ParseSocksaddrHostPort(sni, 0).Fqdn; domain != "" {
+			metadata.Domain = domain
+		}
 		return nil
 	} else if outcome == helloNeedMore {
 		return E.Cause1(ErrNeedMoreData, io.ErrUnexpectedEOF)
@@ -37,10 +39,12 @@ func TLSClientHello(ctx context.Context, metadata *adapter.InboundContext, reade
 	}).HandshakeContext(ctx)
 	if clientHello != nil {
 		metadata.Protocol = C.ProtocolTLS
-		metadata.Domain = M.ParseSocksaddrHostPort(clientHello.ServerName, 0).Fqdn
+		if domain := M.ParseSocksaddrHostPort(clientHello.ServerName, 0).Fqdn; domain != "" {
+			metadata.Domain = domain
+		}
 		return nil
 	}
-	if errors.Is(err, io.ErrUnexpectedEOF) {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return E.Cause1(ErrNeedMoreData, err)
 	} else {
 		return err

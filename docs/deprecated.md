@@ -4,6 +4,10 @@ icon: material/delete-alert
 
 # Deprecated Feature List
 
+## 1.14.10
+
+xhttp-box has removed the CCM and OCM services. Remove their entries from `services` before upgrading.
+
 ## 1.14.0
 
 #### Legacy `download_detour` remote rule-set option

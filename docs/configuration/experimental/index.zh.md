@@ -11,6 +11,7 @@
 {
   "experimental": {
     "cache_file": {},
+    "fakeip_redis": {},
     "clash_api": {},
     "v2ray_api": {}
   }
@@ -19,8 +20,9 @@
 
 ### 字段
 
-| 键            | 格式                       |
-|--------------|--------------------------|
-| `cache_file` | [缓存文件](./cache-file/)     |
-| `clash_api`  | [Clash API](./clash-api/) |
-| `v2ray_api`  | [V2Ray API](./v2ray-api/) |
+| 键              | 格式                             |
+|----------------|----------------------------------|
+| `cache_file`   | [缓存文件](./cache-file/)          |
+| `fakeip_redis` | [FakeIP Redis 存储](./fakeip-redis/) |
+| `clash_api`    | [Clash API](./clash-api/)        |
+| `v2ray_api`    | [V2Ray API](./v2ray-api/)        |

@@ -1,3 +1,5 @@
+The HTTP proxy supports TCP tunnels. CONNECT-UDP is unsupported.
+
 ### Structure
 
 ```json

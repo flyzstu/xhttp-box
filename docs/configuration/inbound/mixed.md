@@ -1,5 +1,7 @@
 `mixed` inbound is a socks4, socks4a, socks5 and http server.
 
+The HTTP proxy supports TCP tunnels. CONNECT-UDP is unsupported. SOCKS5 still supports UDP forwarding.
+
 ### Structure
 
 ```json

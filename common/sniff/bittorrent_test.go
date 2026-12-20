@@ -108,3 +108,20 @@ func TestSniffNotUTP(t *testing.T) {
 		require.Error(t, err)
 	}
 }
+
+func TestUTPRejectsWireGuardHandshakes(t *testing.T) {
+	for _, tc := range []struct {
+		size  int
+		retry byte
+	}{{148, 0}, {1348, 0}, {1348, 0x80}} {
+		packet := make([]byte, tc.size)
+		packet[0], packet[3] = 1, tc.retry
+		var metadata adapter.InboundContext
+		require.Error(t, sniff.UTP(t.Context(), &metadata, packet))
+		require.Empty(t, metadata.Protocol)
+		// A uTP SYN of the same size must still be recognized.
+		packet[0] = 0x41
+		require.NoError(t, sniff.UTP(t.Context(), &metadata, packet))
+		require.Equal(t, C.ProtocolBitTorrent, metadata.Protocol)
+	}
+}

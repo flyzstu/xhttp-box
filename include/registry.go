@@ -62,6 +62,7 @@ func InboundRegistry() *inbound.Registry {
 	shadowtls.RegisterInbound(registry)
 	vless.RegisterInbound(registry)
 	anytls.RegisterInbound(registry)
+	registerTailcatInbound(registry)
 	registerKCPInbound(registry)
 	registerUDPXInbound(registry)
 
@@ -90,6 +91,7 @@ func OutboundRegistry() *outbound.Registry {
 	shadowtls.RegisterOutbound(registry)
 	vless.RegisterOutbound(registry)
 	anytls.RegisterOutbound(registry)
+	registerTailcatOutbound(registry)
 	registerKCPOutbound(registry)
 	registerUDPXOutbound(registry)
 
@@ -105,7 +107,6 @@ func EndpointRegistry() *endpoint.Registry {
 	registerWireGuardEndpoint(registry)
 	registerOpenConnectEndpoint(registry)
 	registerOpenVPNEndpoints(registry)
-	registerMASQUEEndpoint(registry)
 	registerTailscaleEndpoint(registry)
 
 	return registry
@@ -140,12 +141,10 @@ func ServiceRegistry() *service.Registry {
 	resolved.RegisterService(registry)
 	ssmapi.RegisterService(registry)
 
-	registerQUICServices(registry)
 	registerDERPService(registry)
-	registerCCMService(registry)
-	registerOCMService(registry)
 	registerOOMKillerService(registry)
 	registerUSBIPServices(registry)
+	registerStubForRemovedServices(registry)
 
 	return registry
 }
@@ -193,5 +192,14 @@ func registerStubForRemovedOutbounds(registry *outbound.Registry) {
 	})
 	outbound.Register[option.SSHOutboundOptions](registry, C.TypeSSH, func(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.SSHOutboundOptions) (adapter.Outbound, error) {
 		return nil, E.New("SSH outbound is removed in xhttp-box")
+	})
+}
+
+func registerStubForRemovedServices(registry *service.Registry) {
+	service.Register[option.StubOptions](registry, C.TypeCCM, func(ctx context.Context, logger log.ContextLogger, tag string, options option.StubOptions) (adapter.Service, error) {
+		return nil, E.New("CCM service is removed in xhttp-box")
+	})
+	service.Register[option.StubOptions](registry, C.TypeOCM, func(ctx context.Context, logger log.ContextLogger, tag string, options option.StubOptions) (adapter.Service, error) {
+		return nil, E.New("OCM service is removed in xhttp-box")
 	})
 }

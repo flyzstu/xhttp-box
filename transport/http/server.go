@@ -32,7 +32,6 @@ var ConfigureHTTP3ListenerFunc func(ctx context.Context, logger logger.Logger, l
 
 type Handler interface {
 	N.TCPConnectionHandlerEx
-	N.UDPConnectionHandlerEx
 }
 
 type ServerOptions struct {
@@ -41,7 +40,6 @@ type ServerOptions struct {
 	HTTP1         bool
 	HTTP2         bool
 	HTTP2Options  option.HTTP2Options
-	UDP           bool
 	Tunnels       map[string]TunnelHandler
 }
 
@@ -52,7 +50,6 @@ type Server struct {
 	http2Protocols   *http.Protocols
 	http2Config      *http.HTTP2Config
 	http2IdleTimeout time.Duration
-	udp              bool
 	tunnels          map[string]TunnelHandler
 }
 
@@ -61,7 +58,6 @@ func NewServer(options ServerOptions) *Server {
 		authenticator: options.Authenticator,
 		logger:        options.Logger,
 		http1:         options.HTTP1,
-		udp:           options.UDP,
 		tunnels:       options.Tunnels,
 	}
 	if options.HTTP2 {

@@ -102,6 +102,12 @@ func checkOptions(options *Options) error {
 	if err != nil {
 		return err
 	}
+	if options.Experimental != nil {
+		err = checkFakeIPRedis(options.Experimental.FakeIPRedis)
+		if err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

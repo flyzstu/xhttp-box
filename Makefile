@@ -32,7 +32,7 @@ ci_build:
 generate_completions:
 	go run -v --tags "$(TAGS),generate,generate_completions" $(MAIN)
 
-SCHEMA_TAGS ?= $(TAGS),with_kcp_over_tcp
+SCHEMA_TAGS ?= $(TAGS),with_kcp_over_tcp,with_udpx
 
 schema:
 	go run -ldflags "$(LDFLAGS_SHARED)" --tags "$(SCHEMA_TAGS)" $(MAIN) schema -o docs/schema.json

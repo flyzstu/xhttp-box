@@ -4,6 +4,10 @@ icon: material/delete-alert
 
 # 废弃功能列表
 
+## 1.14.10
+
+xhttp-box 已移除 CCM 和 OCM 服务。升级前请删除 `services` 中对应的配置。
+
 ## 1.14.0
 
 #### 旧版远程规则集 `download_detour` 选项

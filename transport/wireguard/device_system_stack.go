@@ -269,7 +269,7 @@ func (ep *deviceEndpoint) ParseHeader(ptr *stack.PacketBuffer) bool {
 func (ep *deviceEndpoint) WritePackets(list stack.PacketBufferList) (int, tcpip.Error) {
 	for _, packetBuffer := range list.AsSlice() {
 		destination := packetBuffer.Network().DestinationAddress()
-		ep.device.InputPacket(destination.AsSlice(), packetBuffer.AsSlices())
+		ep.device.InputPackets([]*device.InputPacketRef{{Destination: destination.AsSlice(), PacketSlices: packetBuffer.AsSlices()}})
 	}
 	return list.Len(), nil
 }

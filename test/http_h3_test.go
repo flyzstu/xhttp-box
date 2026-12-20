@@ -27,7 +27,6 @@ import (
 	"github.com/sagernet/sing/common/json/badoption"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
-	"github.com/sagernet/sing/protocol/socks"
 
 	"github.com/stretchr/testify/require"
 )
@@ -115,7 +114,12 @@ func TestHTTPInboundHTTP3(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, rejectedResponse.StatusCode)
 }
 
-func openHTTP3ConnectUDP(t *testing.T, ctx context.Context, clientConn *http3.ClientConn, path string) *http3.RequestStream {
+func TestHTTP3RejectConnectUDP(t *testing.T) {
+	_, certPem, keyPem := createSelfSignedCertificate(t, "example.org")
+	startTLSHTTPInbound(t, certPem, keyPem, []int{1, 2, 3}, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	clientConn := dialHTTP3Proxy(t, serverPort, true)
 	stream, err := clientConn.OpenRequestStream(ctx)
 	require.NoError(t, err)
 	err = stream.SendRequestHeader(&http.Request{
@@ -124,7 +128,7 @@ func openHTTP3ConnectUDP(t *testing.T, ctx context.Context, clientConn *http3.Cl
 		URL: &url.URL{
 			Scheme: "https",
 			Host:   "example.org",
-			Path:   path,
+			Path:   "/.well-known/masque/udp/127.0.0.1/53/",
 		},
 		Host: "example.org",
 		Header: http.Header{
@@ -135,45 +139,8 @@ func openHTTP3ConnectUDP(t *testing.T, ctx context.Context, clientConn *http3.Cl
 	require.NoError(t, err)
 	response, err := stream.ReadResponse()
 	require.NoError(t, err)
-	require.Equal(t, http.StatusOK, response.StatusCode)
-	return stream
-}
-
-func TestHTTPInboundConnectUDPHTTP3(t *testing.T) {
-	_, certPem, keyPem := createSelfSignedCertificate(t, "example.org")
-	startTLSHTTPInbound(t, certPem, keyPem, []int{1, 2, 3}, nil)
-	echo := startUDPEcho(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	clientConn := dialHTTP3Proxy(t, serverPort, true)
-	stream := openHTTP3ConnectUDP(t, ctx, clientConn, connectUDPPath(echo))
-	for i := 0; i < 3; i++ {
-		err := stream.SendDatagram(append([]byte{0}, []byte("ping")...))
-		require.NoError(t, err)
-		datagram, err := stream.ReceiveDatagram(ctx)
-		require.NoError(t, err)
-		require.Equal(t, append([]byte{0}, []byte("ping")...), datagram)
-	}
-	writeDatagramCapsule(t, stream, []byte("capsule"))
-	datagram, err := stream.ReceiveDatagram(ctx)
-	require.NoError(t, err)
-	require.Equal(t, append([]byte{0}, []byte("capsule")...), datagram)
-	err = stream.SendDatagram(append([]byte{0x40, 0x00}, []byte("varint")...))
-	require.NoError(t, err)
-	datagram, err = stream.ReceiveDatagram(ctx)
-	require.NoError(t, err)
-	require.Equal(t, append([]byte{0}, []byte("varint")...), datagram)
-	stream.Close()
-
-	capsuleConn := dialHTTP3Proxy(t, serverPort, false)
-	capsuleStream := openHTTP3ConnectUDP(t, ctx, capsuleConn, connectUDPPath(echo))
-	reader := std_bufio.NewReader(capsuleStream)
-	for i := 0; i < 3; i++ {
-		writeDatagramCapsule(t, capsuleStream, []byte("capsule"))
-		require.Equal(t, "capsule", string(readDatagramCapsule(t, reader)))
-	}
-	capsuleStream.Close()
+	defer response.Body.Close()
+	require.Equal(t, http.StatusNotImplemented, response.StatusCode)
 }
 
 func startHTTP3OnlyInbound(t *testing.T, certPem string, keyPem string) {
@@ -260,12 +227,7 @@ func TestHTTPOutboundHTTP3(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "hello", string(body))
 	}
-	dialer := socks.NewClient(N.SystemDialer, M.ParseSocksaddrHostPort("127.0.0.1", clientPort), socks.Version5, "", "")
-	dialUDP := func() (net.PacketConn, error) {
-		return dialer.ListenPacket(context.Background(), M.ParseSocksaddrHostPort("127.0.0.1", testPort))
-	}
-	require.NoError(t, testPingPongWithPacketConn(t, testPort, dialUDP))
-	require.NoError(t, testLargeDataWithPacketConn(t, testPort, dialUDP))
+
 }
 
 func TestHTTPOutboundHTTP3Fallback(t *testing.T) {
@@ -369,5 +331,5 @@ func TestHTTPOutboundHTTP3Cancel(t *testing.T) {
 	packetCtx, packetCancel := context.WithTimeout(context.Background(), time.Second)
 	defer packetCancel()
 	_, err = client.ListenPacket(packetCtx, M.ParseSocksaddrHostPort("127.0.0.1", testPort))
-	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.ErrorIs(t, err, N.ErrUnknownNetwork)
 }

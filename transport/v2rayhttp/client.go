@@ -2,6 +2,7 @@ package v2rayhttp
 
 import (
 	"context"
+	"io"
 	"math/rand"
 	"net"
 	"net/http"
@@ -175,10 +176,17 @@ func (c *Client) dialHTTP2(ctx context.Context) (net.Conn, error) {
 			if handshakeTimedOut.Load() {
 				err = os.ErrDeadlineExceeded
 			}
+			if body, ok := conn.body.(*io.PipeReader); ok {
+				body.CloseWithError(err)
+			}
 			conn.established(nil, err)
 		} else if response.StatusCode != 200 {
 			response.Body.Close()
-			conn.established(nil, E.New("v2ray-http: unexpected status: ", response.Status))
+			err = E.New("v2ray-http: unexpected status: ", response.Status)
+			if body, ok := conn.body.(*io.PipeReader); ok {
+				body.CloseWithError(err)
+			}
+			conn.established(nil, err)
 		} else {
 			conn.established(response.Body, nil)
 		}

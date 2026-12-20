@@ -1,5 +1,7 @@
 `http` outbound is a HTTP CONNECT proxy client.
 
+The HTTP proxy supports TCP tunnels. CONNECT-UDP is unsupported.
+
 ### Structure
 
 ```json

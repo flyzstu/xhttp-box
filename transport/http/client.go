@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -22,7 +21,7 @@ import (
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
-	"github.com/sagernet/sing/common/bufio/deadline"
+
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
@@ -218,11 +217,7 @@ func (c *Client) clearHTTP3Broken() {
 }
 
 func (c *Client) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	switch N.NetworkName(network) {
-	case N.NetworkTCP:
-	case N.NetworkUDP:
-		return nil, os.ErrInvalid
-	default:
+	if N.NetworkName(network) != N.NetworkTCP {
 		return nil, E.Extend(N.ErrUnknownNetwork, network)
 	}
 	if c.http3Available() {
@@ -377,48 +372,8 @@ func statusError(response *http.Response) error {
 	}
 }
 
-func (c *Client) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-	packetConn, err := c.listenPacket(ctx, destination)
-	if err != nil {
-		return nil, err
-	}
-	return deadline.NewPacketConn(bufio.NewNetPacketConn(&boundPacketConn{PacketConn: packetConn, destination: destination.Unwrap()})), nil
-}
-
-func (c *Client) listenPacket(ctx context.Context, destination M.Socksaddr) (N.PacketConn, error) {
-	conn, stream, err := c.openTunnel(ctx, tunnelRequest{
-		protocol:    connectUDPProtocol,
-		url:         connectUDPURL(destination),
-		destination: destination,
-	})
-	if err != nil {
-		return nil, err
-	}
-	if stream != nil {
-		return newHTTP3PacketConn(stream, destination, M.Socksaddr{}), nil
-	}
-	return newCapsuleConn(std_bufio.NewReader(conn), conn, destination), nil
+func (c *Client) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
+	return nil, E.Extend(N.ErrUnknownNetwork, N.NetworkUDP)
 }
 
 var _ N.Dialer = (*Client)(nil)
-
-type boundPacketConn struct {
-	N.PacketConn
-	destination M.Socksaddr
-}
-
-func (c *boundPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
-	if destination.Unwrap() != c.destination {
-		buffer.Release()
-		return E.New("connect-udp: destination mismatch: ", destination)
-	}
-	return c.PacketConn.WritePacket(buffer, destination)
-}
-
-func (c *boundPacketConn) NeedAdditionalReadDeadline() bool {
-	return true
-}
-
-func (c *boundPacketConn) Upstream() any {
-	return c.PacketConn
-}

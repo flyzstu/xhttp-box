@@ -88,8 +88,8 @@ func (c *serverConn) serveRequest() (requestResult, error) {
 	switch {
 	case request.Method == http.MethodConnect:
 		return c.serveConnect(ctx, request, source)
-	case c.server.udp && requestIsConnectUDP(request):
-		return c.serveConnectUDP(ctx, request, source)
+	case requestIsUpgrade(request) && headerHasToken(request.Header, "Upgrade", "connect-udp"):
+		return c.reject(request, requestKeepAlive(request), http.StatusNotImplemented, nil, E.New("unsupported CONNECT-UDP upgrade"))
 	case requestIsUpgrade(request):
 		return c.serveForward(ctx, request, source, true)
 	default:

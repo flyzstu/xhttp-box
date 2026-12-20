@@ -3,31 +3,12 @@
 package libbox
 
 import (
-	"os"
-	"os/exec"
-	"syscall"
-
-	"github.com/creack/pty"
+	"github.com/sagernet/sing-box/common/nativeshell"
 	"github.com/sagernet/sing/common"
-	"golang.org/x/sys/unix"
 )
 
 type nativeShellSession struct {
-	shell *os.File
-	cmd   *exec.Cmd
-}
-
-func nativeCredential(uid, gid int32, groups Int32Iterator) *syscall.SysProcAttr {
-	if uid == 0 && gid == 0 {
-		return nil
-	}
-	return &syscall.SysProcAttr{
-		Credential: &syscall.Credential{
-			Uid:    uint32(uid),
-			Gid:    uint32(gid),
-			Groups: common.Map(iteratorToArray[int32](groups), func(g int32) uint32 { return uint32(g) }),
-		},
-	}
+	shell *nativeshell.Shell
 }
 
 func OpenNativeShellSession(
@@ -37,22 +18,23 @@ func OpenNativeShellSession(
 	rows, cols, uid, gid int32,
 	groups Int32Iterator,
 ) (ShellSession, error) {
-	envArray := iteratorToArray[string](environ)
+	env := iteratorToArray[string](environ)
 	if term != "" {
-		envArray = append(envArray, "TERM="+term)
+		env = append(env, "TERM="+term)
 	}
-	command := exec.Command(shell, iteratorToArray[string](args)...)
-	command.Dir = cwd
-	command.Env = envArray
-	command.SysProcAttr = nativeCredential(uid, gid, groups)
-	master, err := pty.StartWithAttrs(command, &pty.Winsize{
-		Rows: uint16(rows),
-		Cols: uint16(cols),
-	}, nil)
+	sh, err := nativeshell.OpenPtyShell(
+		shell,
+		iteratorToArray[string](args),
+		env,
+		cwd,
+		int(uid), int(gid),
+		common.Map(iteratorToArray[int32](groups), func(g int32) int { return int(g) }),
+		uint16(rows), uint16(cols), 0, 0,
+	)
 	if err != nil {
 		return nil, err
 	}
-	return &nativeShellSession{shell: master, cmd: command}, nil
+	return &nativeShellSession{shell: sh}, nil
 }
 
 func OpenNativePipeSession(
@@ -61,61 +43,40 @@ func OpenNativePipeSession(
 	uid, gid int32,
 	groups Int32Iterator,
 ) (ShellSession, error) {
-	envArray := iteratorToArray[string](environ)
-	if len(envArray) == 0 {
-		envArray = os.Environ()
-	}
-	rawFds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	sh, err := nativeshell.OpenSocketpairShell(
+		shell,
+		iteratorToArray[string](args),
+		iteratorToArray[string](environ),
+		cwd,
+		int(uid), int(gid),
+		common.Map(iteratorToArray[int32](groups), func(g int32) int { return int(g) }),
+	)
 	if err != nil {
 		return nil, err
 	}
-	parent := os.NewFile(uintptr(rawFds[0]), "shell")
-	child := os.NewFile(uintptr(rawFds[1]), "shell")
-	command := exec.Command(shell, iteratorToArray[string](args)...)
-	command.Dir = cwd
-	command.Env = envArray
-	command.Stdin = child
-	command.Stdout = child
-	command.Stderr = child
-	command.SysProcAttr = nativeCredential(uid, gid, groups)
-	if err := command.Start(); err != nil {
-		parent.Close()
-		child.Close()
-		return nil, err
-	}
-	child.Close()
-	return &nativeShellSession{shell: parent, cmd: command}, nil
+	return &nativeShellSession{shell: sh}, nil
 }
 
 func (s *nativeShellSession) MasterFD() int32 {
-	return int32(s.shell.Fd())
+	return int32(s.shell.MasterFD())
 }
 
 func (s *nativeShellSession) Resize(rows, cols int32) error {
-	return pty.Setsize(s.shell, &pty.Winsize{
-		Rows: uint16(rows),
-		Cols: uint16(cols),
-	})
+	return s.shell.Resize(uint16(rows), uint16(cols), 0, 0)
 }
 
 func (s *nativeShellSession) Signal(sig int32) error {
-	return s.cmd.Process.Signal(syscall.Signal(sig))
+	return s.shell.Signal(int(sig))
 }
 
 func (s *nativeShellSession) WaitExit() (int32, error) {
-	err := s.cmd.Wait()
-	if err == nil {
-		return 0, nil
+	status, err := s.shell.Wait()
+	if err != nil {
+		return 0, err
 	}
-	if exitErr, ok := err.(*exec.ExitError); ok {
-		return int32(exitErr.ExitCode()), nil
-	}
-	return 0, err
+	return int32(status), nil
 }
 
 func (s *nativeShellSession) Close() error {
-	if s.cmd.Process != nil {
-		_ = s.cmd.Process.Kill()
-	}
 	return s.shell.Close()
 }

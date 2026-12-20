@@ -141,7 +141,7 @@ jobs:
 
       - name: Verify schema consistency
         run: |
-          go run -ldflags "$LDFLAGS" --tags "$BUILD_TAGS,with_kcp_over_tcp" ./cmd/sing-box schema -o "$RUNNER_TEMP/schema.json"
+          go run -ldflags "$LDFLAGS" --tags "$BUILD_TAGS,with_kcp_over_tcp,with_udpx" ./cmd/sing-box schema -o "$RUNNER_TEMP/schema.json"
           diff -u docs/schema.json "$RUNNER_TEMP/schema.json"
 
   extended-connect:
@@ -186,8 +186,8 @@ jobs:
       - name: Multiplexed stream lifecycle
         run: go test -count=1 -race ./transport/v2rayhttp ./transport/v2raygrpclite
 
-      - name: TLS forward scheme and MASQUE over HTTP/2
+      - name: HTTP forwarding and Mixed proxy compatibility
         working-directory: test
         run: >-
           go test -count=1 -v -tags with_quic,badlinkname -ldflags=-checklinkname=0
-          -run '^TestHTTPForwardHTTP2Target$|^TestMASQUESelfToSelf$/^HTTP2$' .
+          -run '^TestHTTPForwardHTTP2Target$|^TestHTTPRejectConnectUDP$|^TestMixedUDPTimeout$' .

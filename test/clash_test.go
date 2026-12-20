@@ -31,8 +31,6 @@ const (
 	ImageV2RayCore             = "v2fly/v2fly-core:latest"
 	ImageTrojan                = "trojangfw/trojan:latest"
 	ImageBoringTun             = "ghcr.io/ntkme/boringtun:edge"
-	ImageHysteria              = "tobyxdd/hysteria:v1.3.5"
-	ImageHysteria2             = "tobyxdd/hysteria:v2"
 	ImageShadowTLS             = "ghcr.io/ihciah/shadow-tls:latest"
 	ImageXRayCore              = "teddysun/xray:latest"
 	ImageShadowsocksLegacy     = "mritd/shadowsocks:latest"
@@ -46,8 +44,6 @@ var allImages = []string{
 	ImageV2RayCore,
 	ImageTrojan,
 	ImageBoringTun,
-	ImageHysteria,
-	ImageHysteria2,
 	ImageShadowTLS,
 	ImageXRayCore,
 	ImageShadowsocksLegacy,

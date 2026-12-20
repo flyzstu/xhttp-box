@@ -60,7 +60,6 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		Logger:        logger,
 		HTTP1:         true,
 		HTTP2:         true,
-		UDP:           true,
 	})
 	if options.TLS != nil {
 		tlsConfig, err := tls.NewServerWithOptions(tls.ServerOptions{

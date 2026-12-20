@@ -48,6 +48,10 @@ func startDockerContainer(t *testing.T, options DockerOptions) {
 		containerOptions.Entrypoint = []string{options.EntryPoint}
 	}
 	containerOptions.Cmd = options.Cmd
+	// V2Ray auto-detection may select the protobuf loader for legacy JSON on stdin.
+	if options.Image == ImageV2RayCore && writeStdin {
+		containerOptions.Cmd = append(containerOptions.Cmd, "-format", "json")
+	}
 	containerOptions.Env = options.Env
 	containerOptions.ExposedPorts = make(nat.PortSet)
 

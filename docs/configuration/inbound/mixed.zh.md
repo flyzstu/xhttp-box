@@ -1,5 +1,7 @@
 `mixed` 入站是一个 socks4, socks4a, socks5 和 http 服务器.
 
+HTTP 代理支持 TCP 隧道，不支持 CONNECT-UDP。SOCKS5 仍支持 UDP 转发。
+
 ### 结构
 
 ```json

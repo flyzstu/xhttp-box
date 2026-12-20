@@ -63,7 +63,7 @@ func (h Inbound) DescribeSchema(builder schema.Builder) (*schema.Node, error) {
 		if registry == nil {
 			return nil, E.New("missing inbound options registry in context")
 		}
-		return registryUnion(builder, registry, []string{C.TypeShadowsocksR}, true)
+		return registryUnion(builder, registry, []string{C.TypeNaive, C.TypeSnell, C.TypeShadowsocksR}, true)
 	})
 }
 

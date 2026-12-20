@@ -25,6 +25,7 @@ import (
 	"github.com/sagernet/sing-box/experimental/cachefile"
 	"github.com/sagernet/sing-box/experimental/clashmode"
 	"github.com/sagernet/sing-box/experimental/deprecated"
+	"github.com/sagernet/sing-box/experimental/fakeipredis"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/direct"
@@ -185,6 +186,19 @@ func New(options Options) (*Box, error) {
 	service.MustRegister[log.Factory](ctx, logFactory)
 
 	var internalServices []adapter.LifecycleService
+	if experimentalOptions.FakeIPRedis != nil && experimentalOptions.FakeIPRedis.Enabled {
+		// Redis takes precedence over experimental.cache_file.store_fakeip.
+		// The cache file is still created for its unrelated features.
+		if experimentalOptions.CacheFile != nil && experimentalOptions.CacheFile.StoreFakeIP {
+			logFactory.Logger().Warn("experimental.cache_file.store_fakeip is ignored because experimental.fakeip_redis is enabled")
+		}
+		fakeIPRedisClient, err := fakeipredis.NewClient(ctx, logFactory.NewLogger("fakeip-redis"), *experimentalOptions.FakeIPRedis)
+		if err != nil {
+			return nil, E.Cause(err, "create fakeip redis client")
+		}
+		service.MustRegister[*fakeipredis.Client](ctx, fakeIPRedisClient)
+		internalServices = append(internalServices, fakeIPRedisClient)
+	}
 	routeOptions := common.PtrValueOrDefault(options.Route)
 	certificateOptions := common.PtrValueOrDefault(options.Certificate)
 	if C.IsAndroid || certificateOptions.Store != "" && certificateOptions.Store != C.CertificateStoreSystem ||

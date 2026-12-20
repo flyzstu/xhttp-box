@@ -3,6 +3,7 @@ package option
 import (
 	"context"
 
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/schema"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/json"
@@ -32,6 +33,9 @@ func (h *Endpoint) UnmarshalJSONContext(ctx context.Context, content []byte) err
 	if err != nil {
 		return err
 	}
+	if h.Type == "masque-client" || h.Type == "masque-server" {
+		return E.New(h.Type, " endpoint is removed in xhttp-box")
+	}
 	registry := service.FromContext[EndpointOptionsRegistry](ctx)
 	if registry == nil {
 		return E.New("missing endpoint fields registry in context")
@@ -54,6 +58,6 @@ func (h Endpoint) DescribeSchema(builder schema.Builder) (*schema.Node, error) {
 		if registry == nil {
 			return nil, E.New("missing endpoint options registry in context")
 		}
-		return registryUnion(builder, registry, nil, true)
+		return registryUnion(builder, registry, []string{C.TypeOpenConnect, C.TypeOpenVPNClient, C.TypeOpenVPNServer, C.TypeTailscale}, true)
 	})
 }

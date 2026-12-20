@@ -18,7 +18,6 @@ const (
 	TypeTrojan             = "trojan"
 	TypeNaive              = "naive"
 	TypeWireGuard          = "wireguard"
-	TypeHysteria           = "hysteria"
 	TypeTor                = "tor"
 	TypeSSH                = "ssh"
 	TypeShadowTLS          = "shadowtls"
@@ -26,12 +25,10 @@ const (
 	TypeShadowsocksR       = "shadowsocksr"
 	TypeVLESS              = "vless"
 	TypeTUIC               = "tuic"
-	TypeHysteria2          = "hysteria2"
 	TypeOpenConnect        = "openconnect"
 	TypeOpenVPNClient      = "openvpn-client"
 	TypeOpenVPNServer      = "openvpn-server"
-	TypeMASQUEClient       = "masque-client"
-	TypeMASQUEServer       = "masque-server"
+	TypeTailcat            = "tailcat"
 	TypeTailscale          = "tailscale"
 	TypeCloudflared        = "cloudflared"
 	TypeDERP               = "derp"
@@ -43,7 +40,6 @@ const (
 	TypeOOMKiller          = "oom-killer"
 	TypeUSBIPServer        = "usbip-server"
 	TypeUSBIPClient        = "usbip-client"
-	TypeHysteriaRealm      = "hysteria-realm"
 	TypeACME               = "acme"
 	TypeCloudflareOriginCA = "cloudflare-origin-ca"
 )
@@ -90,8 +86,6 @@ func ProxyDisplayName(proxyType string) string {
 		return "Naive"
 	case TypeWireGuard:
 		return "WireGuard"
-	case TypeHysteria:
-		return "Hysteria"
 	case TypeTor:
 		return "Tor"
 	case TypeSSH:
@@ -104,8 +98,6 @@ func ProxyDisplayName(proxyType string) string {
 		return "VLESS"
 	case TypeTUIC:
 		return "TUIC"
-	case TypeHysteria2:
-		return "Hysteria2"
 	case TypeAnyTLS:
 		return "AnyTLS"
 	case TypeOpenConnect:
@@ -114,10 +106,8 @@ func ProxyDisplayName(proxyType string) string {
 		return "OpenVPN Client"
 	case TypeOpenVPNServer:
 		return "OpenVPN Server"
-	case TypeMASQUEClient:
-		return "MASQUE Client"
-	case TypeMASQUEServer:
-		return "MASQUE Server"
+	case TypeTailcat:
+		return "Tailcat"
 	case TypeTailscale:
 		return "Tailscale"
 	case TypeCloudflared:

@@ -184,12 +184,9 @@ func (h *httpHandler) ServeHTTP(writer http.ResponseWriter, request *http.Reques
 	ctx = proxyCtx
 	source := badhttp.ForwardedSource(request, connectionSource)
 	if request.Method == http.MethodConnect {
-		switch {
-		case protocol == "":
+		if protocol == "" {
 			h.serveConnect(ctx, writer, request, source)
-		case protocol == connectUDPProtocol && h.server.udp:
-			h.serveConnectUDP(ctx, writer, request, source)
-		default:
+		} else {
 			h.server.logger.ErrorContext(ctx, "process connection from ", source, ": unsupported CONNECT protocol: ", protocol)
 			writer.WriteHeader(http.StatusNotImplemented)
 		}

@@ -3,9 +3,11 @@ package option
 import (
 	"context"
 	"reflect"
+	"slices"
 
 	"github.com/sagernet/sing-box/schema"
 	"github.com/sagernet/sing/common/auth"
+	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/common/json/badjson"
 	"github.com/sagernet/sing/common/json/badoption"
@@ -120,4 +122,62 @@ func (o HTTPOutboundOptions) DescribeSchema(builder schema.Builder) (*schema.Nod
 		return nil, err
 	}
 	return node, nil
+}
+
+func unmarshalHTTPVersionOptions(ctx context.Context, content []byte, baseStruct any, version int, http2Options *HTTP2Options, http3Options *QUICOptions) error {
+	switch version {
+	case 1:
+		return json.UnmarshalContextDisallowUnknownFields(ctx, content, baseStruct)
+	case 0, 2:
+		return badjson.UnmarshallExcludedContext(ctx, content, baseStruct, http2Options)
+	case 3:
+		return badjson.UnmarshallExcludedContext(ctx, content, baseStruct, http3Options)
+	default:
+		return E.New("unknown HTTP version: ", version)
+	}
+}
+
+func unmarshalHTTPVersionsOptions(ctx context.Context, content []byte, baseStruct any, versions []int, http2Options *HTTP2Options, http3Options *QUICOptions) error {
+	for _, version := range versions {
+		if version < 1 || version > 3 {
+			return E.New("unknown HTTP version: ", version)
+		}
+	}
+	switch {
+	case slices.Contains(versions, 3):
+		err := badjson.UnmarshallExcludedContext(ctx, content, baseStruct, http3Options)
+		if err != nil {
+			return err
+		}
+		*http2Options = http3Options.HTTP2Options
+		return nil
+	case slices.Contains(versions, 2):
+		return badjson.UnmarshallExcludedContext(ctx, content, baseStruct, http2Options)
+	default:
+		return json.UnmarshalContextDisallowUnknownFields(ctx, content, baseStruct)
+	}
+}
+
+func httpVersionsVariant(versions []int, http2Options HTTP2Options, http3Options QUICOptions) any {
+	switch {
+	case slices.Contains(versions, 3):
+		return http3Options
+	case slices.Contains(versions, 2):
+		return http2Options
+	default:
+		return nil
+	}
+}
+
+func httpVersionVariant(version int, http2Options HTTP2Options, http3Options QUICOptions) any {
+	switch version {
+	case 1:
+		return nil
+	case 0, 2:
+		return http2Options
+	case 3:
+		return http3Options
+	default:
+		return nil
+	}
 }

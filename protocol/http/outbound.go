@@ -12,7 +12,7 @@ import (
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/transport/http"
 	"github.com/sagernet/sing/common"
-	"github.com/sagernet/sing/common/bufio"
+
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
@@ -33,7 +33,7 @@ type Outbound struct {
 }
 
 func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.HTTPOutboundOptions) (adapter.Outbound, error) {
-	return newHTTPOutbound(ctx, logger, tag, options, C.TypeHTTP, []string{N.NetworkTCP, N.NetworkUDP})
+	return newHTTPOutbound(ctx, logger, tag, options, C.TypeHTTP)
 }
 
 func newRepresents3(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag string, options option.HTTPOutboundOptions) (adapter.Outbound, error) {
@@ -48,10 +48,10 @@ func newRepresents3(ctx context.Context, _ adapter.Router, logger log.ContextLog
 	if options.ServerPort == 0 {
 		options.ServerPort = 443
 	}
-	return newHTTPOutbound(ctx, logger, tag, options, C.TypeRepresents3, []string{N.NetworkTCP})
+	return newHTTPOutbound(ctx, logger, tag, options, C.TypeRepresents3)
 }
 
-func newHTTPOutbound(ctx context.Context, logger log.ContextLogger, tag string, options option.HTTPOutboundOptions, outboundType string, networks []string) (adapter.Outbound, error) {
+func newHTTPOutbound(ctx context.Context, logger log.ContextLogger, tag string, options option.HTTPOutboundOptions, outboundType string) (adapter.Outbound, error) {
 	outboundDialer, err := dialer.New(ctx, options.DialerOptions, options.ServerIsDomain())
 	if err != nil {
 		return nil, err
@@ -76,7 +76,7 @@ func newHTTPOutbound(ctx context.Context, logger log.ContextLogger, tag string, 
 		return nil, err
 	}
 	return &Outbound{
-		Adapter: outbound.NewAdapterWithDialerOptions(outboundType, tag, networks, options.DialerOptions),
+		Adapter: outbound.NewAdapterWithDialerOptions(outboundType, tag, []string{N.NetworkTCP}, options.DialerOptions),
 		logger:  logger,
 		client:  client,
 	}, nil
@@ -106,29 +106,11 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 	case N.NetworkTCP:
 		h.logger.InfoContext(ctx, "outbound connection to ", destination)
 		return h.client.DialContext(ctx, network, destination)
-	case N.NetworkUDP:
-		h.logger.InfoContext(ctx, "outbound packet connection to ", destination)
-		packetConn, err := h.listenPacket(ctx, destination)
-		if err != nil {
-			return nil, err
-		}
-		return bufio.NewBindPacketConn(packetConn, destination), nil
 	default:
 		return nil, E.Extend(N.ErrUnknownNetwork, network)
 	}
 }
 
-func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-	ctx, metadata := adapter.ExtendContext(ctx)
-	metadata.Outbound = h.Tag()
-	metadata.Destination = destination
-	h.logger.InfoContext(ctx, "outbound packet connection to ", destination)
-	return h.listenPacket(ctx, destination)
-}
-
-func (h *Outbound) listenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-	if h.Type() == C.TypeRepresents3 {
-		return nil, E.Extend(N.ErrUnknownNetwork, N.NetworkUDP)
-	}
-	return h.client.ListenPacket(ctx, destination)
+func (h *Outbound) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
+	return nil, E.Extend(N.ErrUnknownNetwork, N.NetworkUDP)
 }

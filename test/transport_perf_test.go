@@ -323,32 +323,6 @@ func TestPerfDirectUDP(t *testing.T) {
 	perfUDPThroughput(t, "direct udp (baseline)", udpConn, M.ParseSocksaddrHostPort("127.0.0.1", echoPort))
 }
 
-func TestPerfMASQUETunnelTCP(t *testing.T) {
-	environment := startMASQUE(t, nil, 3, true, 1500, nil, nil)
-	readinessPort := reserveEchoPort(t)
-	closeEcho := startReadinessEcho(t, readinessPort)
-	defer closeEcho()
-	waitForProxyClientReady(t, environment.clientProxyPort, readinessPort, masqueServerAddress)
-
-	dialer := socks.NewClient(N.SystemDialer, M.ParseSocksaddrHostPort("127.0.0.1", environment.clientProxyPort), socks.Version5, "", "")
-	conn, err := dialer.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddrHostPort(masqueServerAddress, readinessPort))
-	require.NoError(t, err)
-	perfTCPThroughput(t, "masque h3 tunnel TCP", conn)
-}
-
-func TestPerfMASQUETunnelUDP(t *testing.T) {
-	environment := startMASQUE(t, nil, 3, true, 1500, nil, nil)
-	echoPort := reserveUDPPort(t)
-	closeEcho := startPerfUDPEchoServer(t, echoPort)
-	defer closeEcho()
-	waitForProxyClientReady(t, environment.clientProxyPort, reserveEchoPort(t), masqueServerAddress)
-
-	dialer := socks.NewClient(N.SystemDialer, M.ParseSocksaddrHostPort("127.0.0.1", environment.clientProxyPort), socks.Version5, "", "")
-	udpConn, err := dialer.ListenPacket(context.Background(), M.ParseSocksaddrHostPort(masqueServerAddress, echoPort))
-	require.NoError(t, err)
-	perfUDPThroughput(t, "masque h3 tunnel UDP", udpConn, M.ParseSocksaddrHostPort(masqueServerAddress, echoPort))
-}
-
 func TestPerfHTTPTunnelTCP(t *testing.T) {
 	mixedInPort, echoPort := startPerfHTTPTunnelChain(t)
 	closeEcho := startReadinessEcho(t, echoPort)

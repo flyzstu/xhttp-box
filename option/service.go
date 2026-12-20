@@ -3,6 +3,7 @@ package option
 import (
 	"context"
 
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/schema"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/json"
@@ -36,9 +37,15 @@ func (h *Service) UnmarshalJSONContext(ctx context.Context, content []byte) erro
 	if registry == nil {
 		return E.New("missing service fields registry in context")
 	}
+	switch h.Type {
+	case C.TypeCCM:
+		return E.New("CCM service is removed in xhttp-box")
+	case C.TypeOCM:
+		return E.New("OCM service is removed in xhttp-box")
+	}
 	options, loaded := registry.CreateOptions(h.Type)
 	if !loaded {
-		return E.New("unknown inbound type: ", h.Type)
+		return E.New("unknown service type: ", h.Type)
 	}
 	err = badjson.UnmarshallExcludedContext(ctx, content, (*_Service)(h), options)
 	if err != nil {
@@ -54,6 +61,6 @@ func (h Service) DescribeSchema(builder schema.Builder) (*schema.Node, error) {
 		if registry == nil {
 			return nil, E.New("missing service options registry in context")
 		}
-		return registryUnion(builder, registry, nil, true)
+		return registryUnion(builder, registry, []string{C.TypeDERP, C.TypeCCM, C.TypeOCM}, true)
 	})
 }

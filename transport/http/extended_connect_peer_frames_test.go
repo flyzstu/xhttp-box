@@ -256,7 +256,7 @@ func TestExtendedConnectPeerAccepts(t *testing.T) {
 	client := newPeerClient(t, peerAddress, pool, "example.org", true)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	conn, err := client.OpenTunnel(ctx, "connect-udp", "/.well-known/masque/udp/127.0.0.1/1/")
+	conn, err := client.OpenTunnel(ctx, "test-tunnel", "/test-tunnel/")
 	require.NoError(t, err)
 	defer conn.Close()
 	select {
@@ -278,7 +278,7 @@ func TestExtendedConnectPeerRejects(t *testing.T) {
 	client := newPeerClient(t, peerAddress, pool, "example.org", true)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	_, err := client.OpenTunnel(ctx, "connect-udp", "/.well-known/masque/udp/127.0.0.1/1/")
+	_, err := client.OpenTunnel(ctx, "test-tunnel", "/test-tunnel/")
 	require.ErrorIs(t, err, errExtendedConnectUnsupported)
 	time.Sleep(100 * time.Millisecond)
 	require.Nil(t, peer.head.Load(), "the client must not send a request the peer cannot answer")

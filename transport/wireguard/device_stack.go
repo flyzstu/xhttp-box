@@ -227,29 +227,33 @@ func (w *stackDevice) File() *os.File {
 	return nil
 }
 
-func (w *stackDevice) Read(bufs [][]byte, sizes []int, offset int) (count int, err error) {
+func (w *stackDevice) Read(slab []byte, packets []wgTun.ReadPacket) (int, error) {
+	const offset = wgTun.ReadPacketSpacing
+	data := slab[offset : len(slab)-offset]
+	var size int
 	select {
 	case packet, ok := <-w.outbound:
 		if !ok {
 			return 0, os.ErrClosed
 		}
 		defer packet.DecRef()
-		var copyN int
-		/*rangeIterate(packet.Data().AsRange(), func(view *buffer.View) {
-			copyN += copy(bufs[0][offset+copyN:], view.AsSlice())
-		})*/
 		for _, view := range packet.AsSlices() {
-			copyN += copy(bufs[0][offset+copyN:], view)
+			if len(view) > len(data)-size {
+				return 0, wgTun.ErrTooManySegments
+			}
+			size += copy(data[size:], view)
 		}
-		sizes[0] = copyN
-		return 1, nil
 	case packet := <-w.packetOutbound:
 		defer packet.Release()
-		sizes[0] = copy(bufs[0][offset:], packet.Bytes())
-		return 1, nil
+		if len(packet.Bytes()) > len(data) {
+			return 0, wgTun.ErrTooManySegments
+		}
+		size = copy(data, packet.Bytes())
 	case <-w.done:
 		return 0, os.ErrClosed
 	}
+	packets[0] = wgTun.ReadPacket{Offset: offset, Size: size}
+	return 1, nil
 }
 
 func (w *stackDevice) Write(bufs [][]byte, offset int) (count int, err error) {

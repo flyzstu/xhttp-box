@@ -25,7 +25,10 @@ func RegisterOutbound(registry *outbound.Registry) {
 	outbound.Register[option.AnyTLSOutboundOptions](registry, C.TypeAnyTLS, NewOutbound)
 }
 
-var _ adapter.OutboundWithMultiplex = (*Outbound)(nil)
+var (
+	_ adapter.OutboundWithMultiplex   = (*Outbound)(nil)
+	_ adapter.InterfaceUpdateListener = (*Outbound)(nil)
+)
 
 type Outbound struct {
 	outbound.Adapter
@@ -120,6 +123,12 @@ func (h *Outbound) dialOut(ctx context.Context) (net.Conn, error) {
 
 func (h *Outbound) MultiplexEnabled() bool {
 	return true
+}
+
+func (h *Outbound) InterfaceUpdated(ctx context.Context) {
+	if h.client != nil {
+		h.client.Reset()
+	}
 }
 
 func (h *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
