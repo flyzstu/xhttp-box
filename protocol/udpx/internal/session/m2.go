@@ -37,6 +37,8 @@ func newRoute(id uint16) *route {
 type experiment struct {
 	current           *route
 	routes            map[uint16]*route
+	active            []*route
+	activeRR          int
 	used              [1024]uint64
 	generation, group uint64
 	recovered         uint64
@@ -47,6 +49,7 @@ type Experiment interface {
 	contract.Transport
 	SetFEC(k, r byte) error
 	ApplyPath(PathEvent) error
+	SetActivePaths(count int) error
 }
 
 func NewM2(client bool, link contract.PacketIO, clock contract.Clock) Experiment {
@@ -66,6 +69,33 @@ func (s *session) SetFEC(k, r byte) error {
 	})
 }
 func (s *session) ApplyPath(e PathEvent) error { return s.configure(func() error { return s.move(e) }) }
+
+// SetActivePaths configures the set of concurrent paths used to schedule
+// outbound packets. Each path owns independent congestion control, RTT and
+// loss-detection state. count must be in 1..8; count == 1 keeps the single
+// legacy path 0 behavior.
+func (s *session) SetActivePaths(count int) error {
+	return s.configure(func() error {
+		if count < 1 || count > 8 {
+			return wire.ErrMalformed
+		}
+		m := s.m2
+		active := make([]*route, count)
+		for i := range count {
+			id := uint16(i)
+			p := m.routes[id]
+			if p == nil {
+				p = newRoute(id)
+				m.routes[id] = p
+				m.used[id/64] |= uint64(1) << (id % 64)
+			}
+			active[i] = p
+		}
+		m.active = active
+		m.activeRR = 0
+		return nil
+	})
+}
 func (s *session) configure(fn func() error) error {
 	req := &request{kind: reqConfigure, change: fn, reply: make(chan any, 1)}
 	if err := s.submit(context.Background(), req); err != nil {
@@ -126,6 +156,9 @@ func (s *session) move(e PathEvent) error {
 	m.current = newRoute(e.ID)
 	m.routes[e.ID] = m.current
 	s.cc = m.current.cc
+	if len(m.active) <= 1 {
+		m.active = []*route{m.current}
+	}
 	return nil
 }
 

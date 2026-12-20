@@ -5,6 +5,8 @@ package udpx
 import (
 	"context"
 	"crypto/tls"
+	"net"
+	"sync"
 	"time"
 
 	"github.com/sagernet/quic-go"
@@ -13,6 +15,8 @@ import (
 	"github.com/sagernet/sing-box/common/listener"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/protocol/udpx/internal/contract"
+	"github.com/sagernet/sing-box/protocol/udpx/internal/session"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
@@ -31,6 +35,15 @@ type server struct {
 	router   adapter.ConnectionRouterEx
 	cfg      *tls.Config
 	fec      bool
+	outerCC  bool
+
+	stripeMu     sync.Mutex
+	stripeGroups map[[16]byte]*stripeGroup
+}
+
+type stripeGroup struct {
+	ml *multiLink
+	tr session.Experiment
 }
 
 func RegisterInbound(r *inbound.Registry) {
@@ -39,7 +52,7 @@ func RegisterInbound(r *inbound.Registry) {
 		if err != nil {
 			return nil, err
 		}
-		return &server{Adapter: inbound.NewAdapter(Type, tag), ctx: ctx, router: router, cfg: cfg, fec: o.FEC, listener: listener.New(listener.Options{Context: ctx, Logger: logger, Listen: o.ListenOptions})}, nil
+		return &server{Adapter: inbound.NewAdapter(Type, tag), ctx: ctx, router: router, cfg: cfg, fec: o.FEC, outerCC: o.OuterCC, listener: listener.New(listener.Options{Context: ctx, Logger: logger, Listen: o.ListenOptions})}, nil
 	})
 }
 func (s *server) Start(stage adapter.StartStage, scope *adapter.Scope) error {
@@ -68,14 +81,22 @@ func (s *server) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	return nil
 }
 func (s *server) serve(q *quic.Conn) {
-	tr, err := establish(s.ctx, q, false, s.fec)
+	info, err := serverHandshake(s.ctx, q)
 	if err != nil {
 		q.CloseWithError(1, "setup failed")
 		return
 	}
+	if !s.outerCC {
+		q.SetCongestionControl(newPassthroughCC())
+	}
 	ctx := log.ContextWithNewID(s.ctx)
 	md := adapter.InboundContext{Inbound: s.Tag(), InboundType: Type, Source: M.SocksaddrFromNet(q.RemoteAddr())}
 	if q.ConnectionState().TLS.NegotiatedProtocol == udpALPN {
+		tr, err := newSession(link{q}, false, s.fec)
+		if err != nil {
+			q.CloseWithError(1, "setup failed")
+			return
+		}
 		p := newPacketConn(link{q}, tr)
 		p.SetReadDeadline(time.Now().Add(setupTimeout))
 		conn := p
@@ -90,19 +111,102 @@ func (s *server) serve(q *quic.Conn) {
 		s.router.RoutePacketConnectionEx(ctx, bufio.NewCachedPacketConn(conn, b, md.Destination), md, nil)
 		return
 	}
-	wait, cancel := context.WithTimeout(s.ctx, setupTimeout)
-	defer cancel()
-	st, err := tr.AcceptStream(wait)
-	if err != nil {
-		tr.Close()
+	if info.stripeTotal <= 1 {
+		tr, err := newSession(link{q}, false, s.fec)
+		if err != nil {
+			q.CloseWithError(1, "setup failed")
+			return
+		}
+		s.serveTCPStreams(ctx, q.RemoteAddr(), tr)
 		return
 	}
+	s.attachStripe(q, info, ctx)
+}
+
+func (s *server) serveTCPStreams(ctx context.Context, source net.Addr, tr session.Experiment) {
+	defer tr.Close()
+	for {
+		st, err := tr.AcceptStream(s.ctx)
+		if err != nil {
+			return
+		}
+		md := adapter.InboundContext{Inbound: s.Tag(), InboundType: Type, Source: M.SocksaddrFromNet(source)}
+		go s.handleTCPStream(ctx, st, md)
+	}
+}
+
+func (s *server) handleTCPStream(ctx context.Context, st contract.Stream, md adapter.InboundContext) {
 	st.SetReadDeadline(time.Now().Add(setupTimeout))
-	md.Destination, err = M.SocksaddrSerializer.ReadAddrPort(st)
-	if err != nil || !md.Destination.IsValid() || md.Destination.Port == 0 {
-		tr.Close()
+	dst, err := M.SocksaddrSerializer.ReadAddrPort(st)
+	if err != nil || !dst.IsValid() || dst.Port == 0 {
+		st.Close()
 		return
 	}
 	st.SetReadDeadline(time.Time{})
-	s.router.RouteConnectionEx(ctx, &ownedStream{st, tr}, md, nil)
+	md.Destination = dst
+	s.router.RouteConnectionEx(ctx, st, md, nil)
+}
+
+func (s *server) attachStripe(q *quic.Conn, info handshakeInfo, ctx context.Context) {
+	s.stripeMu.Lock()
+	if s.stripeGroups == nil {
+		s.stripeGroups = make(map[[16]byte]*stripeGroup)
+	}
+	group := s.stripeGroups[info.sessionID]
+	s.stripeMu.Unlock()
+	if group != nil {
+		group.ml.attach(q, uint16(info.stripeIndex))
+		return
+	}
+	ml := newMultiLink()
+	tr, err := newSession(ml, false, s.fec)
+	if err != nil {
+		ml.Close()
+		q.CloseWithError(1, "setup failed")
+		return
+	}
+	if err = tr.SetActivePaths(int(info.stripeTotal)); err != nil {
+		_ = tr.Close()
+		ml.Close()
+		q.CloseWithError(1, "setup failed")
+		return
+	}
+	group = &stripeGroup{ml: ml, tr: tr}
+	s.stripeMu.Lock()
+	if s.stripeGroups == nil {
+		s.stripeGroups = make(map[[16]byte]*stripeGroup)
+	}
+	existing := s.stripeGroups[info.sessionID]
+	if existing != nil {
+		s.stripeMu.Unlock()
+		tr.Close()
+		ml.Close()
+		existing.ml.attach(q, uint16(info.stripeIndex))
+		return
+	}
+	s.stripeGroups[info.sessionID] = group
+	s.stripeMu.Unlock()
+	ml.attach(q, uint16(info.stripeIndex))
+	go s.serveTCPStreams(ctx, q.RemoteAddr(), tr)
+	go func(id [16]byte, g *stripeGroup) {
+		<-g.ml.Done()
+		s.stripeMu.Lock()
+		if s.stripeGroups[id] == g {
+			delete(s.stripeGroups, id)
+		}
+		s.stripeMu.Unlock()
+		_ = g.tr.Close()
+	}(info.sessionID, group)
+}
+
+func (s *server) stripeGroupCount() int {
+	s.stripeMu.Lock()
+	defer s.stripeMu.Unlock()
+	return len(s.stripeGroups)
+}
+
+func (s *server) stripeGroup(id [16]byte) *stripeGroup {
+	s.stripeMu.Lock()
+	defer s.stripeMu.Unlock()
+	return s.stripeGroups[id]
 }

@@ -108,13 +108,6 @@ func (p *packetConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 	return len(b), nil
 }
 
-type ownedStream struct {
-	contract.Stream
-	tr contract.Transport
-}
-
-func (s *ownedStream) Close() error { return s.tr.Close() }
-
 // Preserve domain names across the sing packet API.
 func (p *packetConn) ReadPacket(b *buf.Buffer) (M.Socksaddr, error) {
 	_, addr, err := b.ReadPacketFrom(p)

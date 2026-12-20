@@ -1370,3 +1370,58 @@ func TestPartialWriteDeadline(t *testing.T) {
 	require.Positive(t, res.n)
 	require.Less(t, res.n, len(p))
 }
+
+func TestDispatchAfterWriterExit(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	s := &session{ctx: ctx, writerDone: make(chan struct{}), sendCh: make(chan sendJob), sendRecords: make(map[uint64]*sendRecord), nextPN: 1}
+	cancel(net.ErrClosed)
+	go s.writeLoop()
+	<-s.writerDone
+	done := make(chan struct{})
+	go func() {
+		s.dispatchSend(sendJob{op: &op{kind: opACK}})
+		close(done)
+	}()
+	select {
+	case <-done:
+		require.True(t, s.closed)
+		require.ErrorIs(t, s.closeErr, net.ErrClosed)
+	case <-time.After(time.Second):
+		t.Fatal("dispatch blocked after writer exit")
+	}
+}
+
+type stepClock struct {
+	now  time.Time
+	step time.Duration
+}
+
+func (c *stepClock) Now() time.Time {
+	t := c.now
+	c.now = c.now.Add(c.step)
+	return t
+}
+
+func (c *stepClock) NewTimer(time.Duration) contract.Timer { return nil }
+
+func TestPacingTimerNotLostOnClockAdvance(t *testing.T) {
+	base := time.Unix(1000, 0)
+	clk := &stepClock{now: base, step: 2 * time.Millisecond}
+	cc := newCubic()
+	cc.next = base.Add(time.Millisecond)
+	o := &op{kind: opMaxData, streamID: 1, seq: 1, body: &wire.MaxDataBody{ID: 1, Limit: initialCredit}}
+	s := &session{
+		clock:            clk,
+		cc:               cc,
+		ops:              []*op{o},
+		lastPeerProgress: base,
+		srtt:             initialSRTT,
+		rttVar:           initialRTTVar,
+	}
+	s.schedule()
+	require.False(t, s.sending)
+	require.Equal(t, base.Add(time.Millisecond), s.pacingAt)
+	kind, at := s.nextTimerAt(clk.Now())
+	require.Equal(t, timerPacing, kind)
+	require.Equal(t, base.Add(time.Millisecond), at)
+}

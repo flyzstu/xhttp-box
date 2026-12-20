@@ -55,9 +55,10 @@ func (s *session) nextTimerAt(now time.Time) (timerKind, time.Time) {
 			}
 		}
 	}
-	if !s.sending && s.hasSendableWork(now) {
-		ok, wait := s.cc.Allow(now, datagramBudget, s.inflight)
-		if !ok && wait > 0 {
+	if !s.sending && !s.pacingAt.IsZero() {
+		consider(timerPacing, s.pacingAt)
+	} else if !s.sending && s.hasSendableWork(now) {
+		if wait := s.pacingWaitAt(now, datagramBudget); wait > 0 {
 			consider(timerPacing, now.Add(wait))
 		}
 	}
@@ -125,10 +126,10 @@ func (s *session) onTimer() {
 		if !now.Before(s.nextPingAt()) {
 			s.lastPingAt = now
 			if !s.sending && s.inflight < maxInflight {
-				if ok, _ := s.cc.Allow(now, datagramBudget, s.inflight); ok {
+				if ok, route, _ := s.allowSend(now, datagramBudget); ok {
 					s.statPingsSent.Add(1)
 					o := &op{kind: opPing, body: wire.PingBody{}, transient: true}
-					s.dispatchSend(sendJob{op: o, body: o.body, size: wire.EncodedSize(o.body)})
+					s.dispatchSend(sendJob{op: o, body: o.body, size: wire.EncodedSize(o.body), route: route})
 				}
 			}
 		}
@@ -140,6 +141,57 @@ func (s *session) onTimer() {
 }
 
 // ---- scheduler ----
+
+// allowSend checks whether one active path can send size bytes now. In
+// multi-path mode it walks s.m2.active round-robin and returns the first
+// route whose congestion controller allows the send; otherwise it returns
+// the earliest pacing wait among the active paths.
+func (s *session) allowSend(now time.Time, size int) (bool, *route, time.Duration) {
+	if s.m2 != nil && len(s.m2.active) > 1 {
+		active := s.m2.active
+		n := len(active)
+		var minWait time.Duration
+		for i := range n {
+			idx := (s.m2.activeRR + i) % n
+			p := active[idx]
+			ok, wait := p.cc.Allow(now, size, s.inflight)
+			if ok {
+				s.m2.activeRR = (idx + 1) % n
+				return true, p, 0
+			}
+			if wait > 0 && (minWait == 0 || wait < minWait) {
+				minWait = wait
+			}
+		}
+		return false, nil, minWait
+	}
+	ok, wait := s.cc.Allow(now, size, s.inflight)
+	return ok, nil, wait
+}
+
+// pacingWaitAt reports the earliest pacing wait across active paths without
+// advancing the round-robin cursor. Zero means a path can send now or is
+// blocked by the congestion window rather than pacing.
+func (s *session) pacingWaitAt(now time.Time, size int) time.Duration {
+	if s.m2 != nil && len(s.m2.active) > 1 {
+		var minWait time.Duration
+		for _, p := range s.m2.active {
+			ok, wait := p.cc.Allow(now, size, s.inflight)
+			if ok {
+				return 0
+			}
+			if wait > 0 && (minWait == 0 || wait < minWait) {
+				minWait = wait
+			}
+		}
+		return minWait
+	}
+	ok, wait := s.cc.Allow(now, size, s.inflight)
+	if ok {
+		return 0
+	}
+	return wait
+}
 
 func (s *session) hasSendableWork(now time.Time) bool {
 	if s.m2 != nil && len(s.m2.parity) > 0 {
@@ -262,6 +314,7 @@ func (s *session) pickDataUnqueued(now time.Time) *sendJob {
 // frames are gated by CC. Control is preferred but yields after 4 packets;
 // data opportunities alternate between DATAGRAM and STREAM.
 func (s *session) schedule() {
+	s.pacingAt = time.Time{}
 	if s.sending || s.closed || s.shutdownDone {
 		return
 	}
@@ -279,20 +332,30 @@ func (s *session) schedule() {
 			}
 		}
 		o := &op{kind: opACK, body: body, transient: true}
+		var route *route
+		if s.m2 != nil {
+			route = s.m2.routes[target.path]
+		}
 		s.statACKsSent.Add(1)
-		s.dispatchSend(sendJob{op: o, body: body, size: wire.EncodedSize(body)})
+		s.dispatchSend(sendJob{op: o, body: body, size: wire.EncodedSize(body), path: target.path, route: route})
 		return
 	}
 	if s.m2 != nil && len(s.m2.parity) > 0 {
-		if ok, _ := s.cc.Allow(now, wire.ShardSize, s.inflight); ok {
+		if ok, route, wait := s.allowSend(now, wire.ShardSize); ok {
 			b := (*wire.Member)(&s.m2.parity[0])
 			s.m2.parity = s.m2.parity[1:]
-			s.dispatchSend(sendJob{op: &op{kind: opDatagram, transient: true}, body: b, size: wire.ShardSize})
+			s.dispatchSend(sendJob{op: &op{kind: opDatagram, transient: true}, body: b, size: wire.ShardSize, route: route})
+		} else if wait > 0 {
+			// Retain the pacing deadline even if clock advances before armTimer.
+			s.pacingAt = now.Add(wait)
 		}
 		return
 	}
-	s.refillTxQ(now)
-	for len(s.txQ) > 0 && s.jobInvalid(&s.txQ[0]) {
+	for {
+		s.refillTxQ(now)
+		if len(s.txQ) == 0 || !s.jobInvalid(&s.txQ[0]) {
+			break
+		}
 		s.popTxQ()
 	}
 	hasTx := len(s.txQ) > 0
@@ -333,6 +396,7 @@ func (s *session) schedule() {
 	case hasUDP:
 		cands[0], n = makeUDP(), 1
 	}
+	var pacingWait time.Duration
 	for i := range n {
 		c := cands[i]
 		if s.inflight >= maxInflight {
@@ -342,8 +406,11 @@ func (s *session) schedule() {
 		if s.m2 != nil && s.m2.enc.k != 0 && c.job.op.kind == opStream && !c.job.op.sentOnce {
 			size = wire.ShardSize
 		}
-		ok, _ := s.cc.Allow(now, size, s.inflight)
+		ok, route, wait := s.allowSend(now, size)
 		if !ok {
+			if wait > 0 && (pacingWait == 0 || wait < pacingWait) {
+				pacingWait = wait
+			}
 			continue
 		}
 		var job sendJob
@@ -358,7 +425,12 @@ func (s *session) schedule() {
 				s.controlStreak = 0
 			}
 		}
+		job.route = route
 		s.dispatchSend(job)
 		return
+	}
+	if pacingWait > 0 {
+		// Retain the pacing deadline even if clock advances before armTimer.
+		s.pacingAt = now.Add(pacingWait)
 	}
 }

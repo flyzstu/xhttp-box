@@ -4,6 +4,7 @@ package session
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -248,6 +249,125 @@ func TestM2SharedWindow(t *testing.T) {
 	require.Greater(t, min(left, right), 1137*24)
 	require.Equal(t, p, e.readN(t, x, len(p)))
 	require.Equal(t, p, e.readN(t, y, len(p)))
+}
+
+func TestM2ActivePathsValidation(t *testing.T) {
+	e := m2Pair(t)
+	for _, count := range []int{0, 9, -1} {
+		require.ErrorIs(t, e.client.SetActivePaths(count), wire.ErrMalformed)
+	}
+	require.NoError(t, e.client.SetActivePaths(3))
+	require.Len(t, e.client.m2.active, 3)
+	seen := map[*route]bool{}
+	for i, p := range e.client.m2.active {
+		require.EqualValues(t, i, p.id)
+		require.Same(t, e.client.m2.routes[uint16(i)], p)
+		require.False(t, seen[p])
+		require.NotNil(t, p.cc)
+		seen[p] = true
+	}
+	require.NotSame(t, e.client.m2.active[0].cc, e.client.m2.active[1].cc)
+	require.NoError(t, e.client.SetActivePaths(1))
+	require.Equal(t, []*route{e.client.m2.routes[0]}, e.client.m2.active)
+}
+
+// pathReorderLink holds path 0 sends until a threshold of packets on other
+// paths has been sent, emulating cross-stripe reordering without dropping.
+type pathReorderLink struct {
+	*link.MockLink
+
+	mu        sync.Mutex
+	enabled   bool
+	threshold int
+	others    int
+	held      []contract.Packet
+	counts    map[uint16]int
+}
+
+func (l *pathReorderLink) enable(threshold int) {
+	l.mu.Lock()
+	l.enabled = true
+	l.threshold = threshold
+	l.counts = make(map[uint16]int)
+	l.mu.Unlock()
+}
+
+func (l *pathReorderLink) pathCounts() map[uint16]int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make(map[uint16]int, len(l.counts))
+	for k, v := range l.counts {
+		out[k] = v
+	}
+	return out
+}
+
+func (l *pathReorderLink) Send(ctx context.Context, pkt contract.Packet) error {
+	l.mu.Lock()
+	if !l.enabled {
+		l.mu.Unlock()
+		return l.MockLink.Send(ctx, pkt)
+	}
+	l.counts[pkt.Path]++
+	if pkt.Path == 0 && l.others < l.threshold {
+		data := append([]byte(nil), pkt.Bytes...)
+		l.held = append(l.held, contract.Packet{Path: pkt.Path, Bytes: data})
+		l.mu.Unlock()
+		return nil
+	}
+	var flush []contract.Packet
+	if pkt.Path != 0 {
+		l.others++
+		if l.others >= l.threshold && len(l.held) > 0 {
+			flush = l.held
+			l.held = nil
+		}
+	}
+	l.mu.Unlock()
+	err := l.MockLink.Send(ctx, pkt)
+	for _, h := range flush {
+		if sendErr := l.MockLink.Send(ctx, h); sendErr != nil && err == nil {
+			err = sendErr
+		}
+	}
+	return err
+}
+
+func TestM2ActivePathsReorderNoFalseLoss(t *testing.T) {
+	clock := link.NewManualClock(testTime())
+	a, b := link.NewMockPair(clock, 0)
+	reorder := &pathReorderLink{MockLink: a}
+	e := &testEnv{
+		clock:  clock,
+		pair:   a.Pair(),
+		a:      a,
+		b:      b,
+		client: NewM2(true, reorder, clock).(*session),
+		server: NewM2(false, b, clock).(*session),
+	}
+	t.Cleanup(func() { e.client.Close(); e.server.Close() })
+	c, s := e.openPair(t)
+	for _, peer := range []*session{e.client, e.server} {
+		e.pump(t, "active paths", func() bool {
+			err := peer.SetActivePaths(3)
+			if err == ErrBusy {
+				return false
+			}
+			require.NoError(t, err)
+			return true
+		}, time.Millisecond, 1000)
+	}
+	reorder.enable(12)
+	payload := pattern(1137 * 40)
+	_, err := c.Write(payload)
+	require.NoError(t, err)
+	require.Equal(t, payload, e.readN(t, s, len(payload)))
+	require.Zero(t, e.client.Stats().Retransmits, "ACKs on other stripes must not falsely mark path 0 lost")
+	counts := reorder.pathCounts()
+	require.Len(t, counts, 3)
+	for path, n := range counts {
+		require.Greater(t, n, 0, "path %d should carry outbound packets", path)
+	}
 }
 
 func TestM2RecentACK(t *testing.T) {

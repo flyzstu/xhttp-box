@@ -145,11 +145,12 @@ type readResult struct {
 }
 
 type sendJob struct {
-	path uint16
-	op   *op
-	body wire.Body
-	size int
-	pn   uint64 // allocated by the loop before the write
+	path  uint16
+	route *route
+	op    *op
+	body  wire.Body
+	size  int
+	pn    uint64 // allocated by the loop before the write
 }
 
 type recvEvent struct {
@@ -272,6 +273,7 @@ type session struct {
 	timer     contract.Timer
 	timerKind timerKind
 	timerAt   time.Time
+	pacingAt  time.Time
 
 	sending      bool
 	pendingSend  *sendRecord // record of the outstanding write
@@ -370,7 +372,7 @@ func start(client bool, io contract.PacketIO, clock contract.Clock, m2 bool) *se
 		p := newRoute(0)
 		s.version = wire.VersionM2
 		s.cc = p.cc
-		s.m2 = &experiment{current: p, routes: map[uint16]*route{0: p}, enc: encoder{k: 8, r: 1}}
+		s.m2 = &experiment{current: p, routes: map[uint16]*route{0: p}, active: []*route{p}, enc: encoder{k: 8, r: 1}}
 		s.m2.used[0] = 1
 	}
 	go s.run()
@@ -476,9 +478,7 @@ func (s *session) writeLoop() {
 	}
 }
 
-// dispatchSend hands one job to the write goroutine. The writer is idle
-// whenever sending is false, so the unbuffered handoff never blocks the
-// loop for long. PN is allocated here, before the write, so an ACK that
+// dispatchSend hands one job to the write goroutine. PN is allocated here, before the write, so an ACK that
 // arrives before Send returns can be matched against the pending record.
 func (s *session) dispatchSend(job sendJob) {
 	if s.nextPN == math.MaxUint64 {
@@ -489,7 +489,11 @@ func (s *session) dispatchSend(job sendJob) {
 	pn := s.nextPN
 	s.nextPN++
 	job.pn = pn
-	job.path = s.activeID()
+	if job.route != nil {
+		job.path = job.route.id
+	} else if job.op.kind != opACK {
+		job.path = s.activeID()
+	}
 	if !s.prepare(&job) {
 		s.failConnection(wire.ErrMalformed, wire.CloseProtocolError)
 		return
@@ -505,7 +509,14 @@ func (s *session) dispatchSend(job sendJob) {
 	}
 	rec.path = job.path
 	if s.m2 != nil {
-		rec.route = s.m2.current
+		switch {
+		case job.route != nil:
+			rec.route = job.route
+		case job.op.kind == opACK:
+			rec.route = s.m2.routes[job.path]
+		default:
+			rec.route = s.m2.current
+		}
 	}
 	s.nextSendSeq++
 	s.sendRecords[pn] = rec
@@ -515,7 +526,14 @@ func (s *session) dispatchSend(job sendJob) {
 	job.op.sentOnce = true
 	s.sending = true
 	s.pendingSend = rec
-	s.sendCh <- job
+	select {
+	case s.sendCh <- job:
+	case <-s.ctx.Done():
+		// The reader can cancel the session before the idle writer accepts
+		// this job. Let run shut down and release all reservations.
+		s.closed = true
+		s.closeErr = context.Cause(s.ctx)
+	}
 }
 
 func (s *session) removeInflight(rec *sendRecord) {
@@ -655,7 +673,7 @@ func (s *session) onSendResult(err error) {
 	}
 	s.inflight++
 	s.inflightBytes += rec.size
-	s.cc.OnSent(contract.Sent{
+	rec.controller(s).OnSent(contract.Sent{
 		Path:          rec.path,
 		PN:            rec.pn,
 		Size:          rec.size,
