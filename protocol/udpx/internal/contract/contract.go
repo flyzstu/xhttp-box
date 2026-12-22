@@ -61,6 +61,11 @@ type Feedback struct {
 	RTT, SRTT      time.Duration
 	InflightAfter  int
 	DeliveredBytes uint64
+	// Control marks a transport-control frame (MAX_DATA, PING, stream
+	// lifecycle) rather than application-bearing STREAM/DATAGRAM data.
+	// It still consumes and releases congestion window, but its delivery
+	// must not count as a bandwidth sample.
+	Control bool
 }
 
 // CongestionControl is one instance per path; every size is a full internal

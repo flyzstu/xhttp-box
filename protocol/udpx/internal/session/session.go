@@ -1622,11 +1622,13 @@ func (s *session) settleAck(rec *sendRecord, now time.Time) {
 			}
 		}
 		if rec.ccTracked {
+			control := rec.op != nil && rec.op.kind != opStream && rec.op.kind != opDatagram
 			rec.controller(s).OnAck(contract.Feedback{
-				Packet: contract.Sent{Path: rec.path, PN: rec.pn, Size: rec.size, At: rec.at, InflightAfter: s.inflight},
-				Now:    now,
-				RTT:    rtt,
-				SRTT:   rec.rtt(s),
+				Packet:  contract.Sent{Path: rec.path, PN: rec.pn, Size: rec.size, At: rec.at, InflightAfter: s.inflight},
+				Now:     now,
+				RTT:     rtt,
+				SRTT:    rec.rtt(s),
+				Control: control,
 			})
 		}
 	}

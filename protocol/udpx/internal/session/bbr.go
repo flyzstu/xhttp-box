@@ -151,6 +151,9 @@ func (b *bbr) OnAck(f contract.Feedback) {
 			b.minRTTAt = now
 		}
 	}
+	if f.Control {
+		return
+	}
 	b.delivered += uint64(f.Packet.Size)
 	if b.roundStart.IsZero() {
 		b.roundStart = now
