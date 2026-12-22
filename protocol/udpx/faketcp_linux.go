@@ -243,6 +243,11 @@ func (s *server) serveFakeTCP(sc *faketcp.ServerConn) {
 				_ = pl.Close()
 				continue
 			}
+			if err = configureSession(tr, s.sessionConfig()); err != nil {
+				_ = tr.Close()
+				_ = pl.Close()
+				continue
+			}
 			ctx := log.ContextWithNewID(s.ctx)
 			go func(peerAddr net.Addr, peerLink *fakeTCPServerLink) {
 				defer peerLink.Close()
@@ -309,6 +314,11 @@ func (c *client) dialFakeTCPSession(ctx context.Context) (*pooledSession, error)
 		_ = ftLink.Close()
 		return nil, err
 	}
+	if err = configureSession(tr, c.sessionConfig()); err != nil {
+		_ = tr.Close()
+		_ = ftLink.Close()
+		return nil, err
+	}
 	_ = tr.SetZeroRTTOpen(true)
 	return &pooledSession{
 		tr:      tr,
@@ -361,6 +371,11 @@ func (c *client) listenFakeTCPPacket(ctx context.Context) (net.PacketConn, error
 	ftLink := newFakeTCPClientLink(fc)
 	tr, err := newSession(ftLink, true, c.fec, c.cc)
 	if err != nil {
+		_ = ftLink.Close()
+		return nil, err
+	}
+	if err = configureSession(tr, c.sessionConfig()); err != nil {
+		_ = tr.Close()
 		_ = ftLink.Close()
 		return nil, err
 	}

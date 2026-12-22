@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,6 +22,7 @@ import (
 	"github.com/sagernet/sing-box/protocol/udpx/internal/contract"
 	"github.com/sagernet/sing-box/protocol/udpx/internal/session"
 	"github.com/sagernet/sing-box/protocol/udpx/internal/wire"
+	E "github.com/sagernet/sing/common/exceptions"
 )
 
 const (
@@ -48,13 +50,59 @@ type Security struct {
 	// CC selects the inner congestion controller ("cubic", "bbr", or "brutal").
 	CC string `json:"cc,omitempty"`
 	// Transport selects the outer carrier: "" / "quic" (default) or "faketcp".
-	Transport   string   `json:"transport,omitempty"`
+	Transport string `json:"transport,omitempty"`
+	// PathStrategy selects multipath scheduling: "round_robin" (default) or
+	// experimental "adaptive".
+	PathStrategy string `json:"path_strategy,omitempty"`
+	// FECPolicy selects fixed (default) or experimental adaptive FEC tiers.
+	FECPolicy string `json:"fec_policy,omitempty"`
+	// PathExplore enables the independent candidate-stripe experiment. It
+	// requires path_strategy "adaptive" and enough established stripes.
+	PathExplore bool     `json:"path_explore,omitempty"`
 	PSK         string   `json:"psk,omitempty"`
 	Cipher      string   `json:"cipher,omitempty"`
 	Interface   string   `json:"interface,omitempty"`
 	LocalIP     string   `json:"local_ip,omitempty"`
 	GatewayMAC  string   `json:"gateway_mac,omitempty"`
 	ServerNames []string `json:"server_names,omitempty"`
+}
+
+func validateSecurity(o Security) error {
+	switch o.PathStrategy {
+	case "", "round_robin", "adaptive":
+	default:
+		return E.New("udpx: invalid path_strategy ", o.PathStrategy, " (expected \"round_robin\" or \"adaptive\")")
+	}
+	switch o.FECPolicy {
+	case "", "fixed":
+	case "auto":
+		if !o.FEC {
+			return E.New("udpx: fec_policy \"auto\" requires fec enabled")
+		}
+	default:
+		return E.New("udpx: invalid fec_policy ", o.FECPolicy, " (expected \"fixed\" or \"auto\")")
+	}
+	if o.PathExplore && o.PathStrategy != "adaptive" {
+		return E.New("udpx: path_explore requires path_strategy \"adaptive\"")
+	}
+	return nil
+}
+
+func configureSession(tr session.Experiment, o Security) error {
+	if err := tr.SetPathStrategy(o.PathStrategy); err != nil {
+		return err
+	}
+	if o.FECPolicy != "" {
+		if err := tr.SetFECPolicy(o.FECPolicy); err != nil {
+			return err
+		}
+	}
+	if o.PathExplore {
+		if err := tr.SetPathExplore(true); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func validateTransport(transport string) error {
@@ -177,16 +225,20 @@ type multiLink struct {
 	done     chan struct{}
 	stopOnce sync.Once
 
-	mu     sync.Mutex
-	closed bool
-	conns  []*multiConn
-	next   atomic.Uint64
-	wg     sync.WaitGroup
+	mu       sync.Mutex
+	closed   bool
+	conns    []*multiConn
+	paths    map[uint16]contract.PathStatus
+	nextGen  uint64
+	statusCh chan struct{}
+	next     atomic.Uint64
+	wg       sync.WaitGroup
 }
 
 type multiConn struct {
 	q          *quic.Conn
 	path       uint16
+	gen        uint64
 	closed     atomic.Bool
 	draining   atomic.Bool
 	drainTimer *time.Timer
@@ -201,11 +253,52 @@ var stripeDrainGrace = 5 * time.Second
 func newMultiLink() *multiLink {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	return &multiLink{
-		ctx:    ctx,
-		cancel: cancel,
-		inbox:  make(chan contract.Packet, multiLinkInbox),
-		done:   make(chan struct{}),
+		ctx:      ctx,
+		cancel:   cancel,
+		inbox:    make(chan contract.Packet, multiLinkInbox),
+		done:     make(chan struct{}),
+		paths:    make(map[uint16]contract.PathStatus),
+		statusCh: make(chan struct{}, 1),
 	}
+}
+
+func (ml *multiLink) notifyStatus() {
+	select {
+	case ml.statusCh <- struct{}{}:
+	default:
+	}
+}
+
+// refreshPathLocked recomputes the advertised status for one path from the
+// active, non-draining connections. A closed old generation must never clear
+// a newer generation's active state.
+func (ml *multiLink) refreshPathLocked(path uint16) {
+	var up bool
+	var gen uint64
+	for _, mc := range ml.conns {
+		if mc.path != path || mc.closed.Load() || mc.draining.Load() || mc.q.Context().Err() != nil {
+			continue
+		}
+		if mc.gen >= gen {
+			gen = mc.gen
+			up = true
+		}
+	}
+	prev, ok := ml.paths[path]
+	if !up {
+		if ok && prev.Generation > gen {
+			gen = prev.Generation
+		}
+		if ok && !prev.Up && prev.Generation == gen {
+			return
+		}
+	}
+	next := contract.PathStatus{ID: path, Generation: gen, Up: up}
+	if ok && prev == next {
+		return
+	}
+	ml.paths[path] = next
+	ml.notifyStatus()
 }
 
 func (ml *multiLink) attach(q *quic.Conn, path uint16) bool {
@@ -216,7 +309,10 @@ func (ml *multiLink) attach(q *quic.Conn, path uint16) bool {
 		q.CloseWithError(0, "")
 		return false
 	}
+	ml.nextGen++
+	mc.gen = ml.nextGen
 	ml.conns = append(ml.conns, mc)
+	ml.refreshPathLocked(path)
 	ml.wg.Add(1)
 	ml.mu.Unlock()
 	go ml.readLoop(mc)
@@ -231,14 +327,17 @@ func (ml *multiLink) replace(q *quic.Conn, path uint16, grace time.Duration) boo
 		q.CloseWithError(0, "")
 		return false
 	}
+	ml.nextGen++
+	mc.gen = ml.nextGen
 	var replaced []*multiConn
 	for _, old := range ml.conns {
-		if old.path == path && !old.closed.Load() {
+		if old.path == path && !old.closed.Load() && !old.draining.Load() {
 			old.draining.Store(true)
 			replaced = append(replaced, old)
 		}
 	}
 	ml.conns = append(ml.conns, mc)
+	ml.refreshPathLocked(path)
 	for _, old := range replaced {
 		if old.drainTimer != nil {
 			old.drainTimer.Stop()
@@ -264,6 +363,7 @@ func (ml *multiLink) expireConn(mc *multiConn) {
 		}
 	}
 	mc.drainTimer = nil
+	ml.refreshPathLocked(mc.path)
 	ml.mu.Unlock()
 	ml.connGone()
 }
@@ -272,6 +372,9 @@ func (ml *multiLink) readLoop(mc *multiConn) {
 	defer ml.wg.Done()
 	defer func() {
 		mc.closed.Store(true)
+		ml.mu.Lock()
+		ml.refreshPathLocked(mc.path)
+		ml.mu.Unlock()
 		ml.connGone()
 	}()
 	for {
@@ -329,55 +432,88 @@ func (ml *multiLink) Send(ctx context.Context, pkt contract.Packet) error {
 	ml.mu.Lock()
 	if ml.closed {
 		ml.mu.Unlock()
-		return net.ErrClosed
+		return &contract.PathSendError{Kind: contract.SendFailureAllClosed, Path: pkt.Path, Err: net.ErrClosed}
 	}
 	var preferred *multiConn
-	conns := make([]*multiConn, 0, len(ml.conns))
+	active := 0
 	for _, mc := range ml.conns {
 		if mc.closed.Load() || mc.draining.Load() || mc.q.Context().Err() != nil {
 			continue
 		}
-		if mc.path == pkt.Path && preferred == nil {
+		active++
+		if mc.path == pkt.Path && (preferred == nil || mc.gen > preferred.gen) {
 			preferred = mc
-			continue
 		}
-		conns = append(conns, mc)
+	}
+	gen := uint64(0)
+	if st, ok := ml.paths[pkt.Path]; ok {
+		gen = st.Generation
+	}
+	if preferred != nil {
+		gen = preferred.gen
 	}
 	ml.mu.Unlock()
-	if preferred == nil && len(conns) == 0 {
-		return net.ErrClosed
+	if preferred == nil {
+		kind := contract.SendFailurePath
+		if active == 0 {
+			kind = contract.SendFailureAllClosed
+		}
+		return &contract.PathSendError{Kind: kind, Path: pkt.Path, Generation: gen, Err: net.ErrClosed}
 	}
-	order := make([]*multiConn, 0, len(conns)+1)
-	if preferred != nil {
-		order = append(order, preferred)
+	err := (link{preferred.q}).Send(ctx, pkt)
+	if err == nil {
+		preferred.sent.Add(1)
+		return nil
 	}
-	if len(conns) > 0 {
-		start := int(ml.next.Add(1)-1) % len(conns)
-		for i := range conns {
-			order = append(order, conns[(start+i)%len(conns)])
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	// A write error retires only the selected connection generation. Other
+	// paths stay untouched, and an older draining connection can never
+	// deactivate a replacement generation.
+	ml.mu.Lock()
+	preferred.closed.Store(true)
+	ml.refreshPathLocked(pkt.Path)
+	active = 0
+	for _, mc := range ml.conns {
+		if !mc.closed.Load() && !mc.draining.Load() && mc.q.Context().Err() == nil {
+			active++
 		}
 	}
-	var lastErr error
-	for _, mc := range order {
-		if mc.closed.Load() || mc.draining.Load() || mc.q.Context().Err() != nil {
-			continue
-		}
-		err := (link{mc.q}).Send(ctx, pkt)
-		if err == nil {
-			mc.sent.Add(1)
-			return nil
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		lastErr = err
-		mc.closed.Store(true)
+	ml.mu.Unlock()
+	if active == 0 && preferred.q.Context().Err() != nil {
+		ml.connGone()
 	}
-	if lastErr == nil {
-		return net.ErrClosed
+	kind := contract.SendFailurePath
+	if active == 0 {
+		kind = contract.SendFailureAllClosed
 	}
-	return errors.Join(net.ErrClosed, lastErr)
+	return &contract.PathSendError{Kind: kind, Path: pkt.Path, Generation: preferred.gen, Err: errors.Join(net.ErrClosed, err)}
 }
+
+// PathStatuses reports the latest connection generation and availability of
+// every path seen by this link.
+func (ml *multiLink) PathStatuses() []contract.PathStatus {
+	ml.mu.Lock()
+	defer ml.mu.Unlock()
+	out := make([]contract.PathStatus, 0, len(ml.paths))
+	for _, st := range ml.paths {
+		out = append(out, st)
+	}
+	slices.SortFunc(out, func(a, b contract.PathStatus) int {
+		switch {
+		case a.ID < b.ID:
+			return -1
+		case a.ID > b.ID:
+			return 1
+		default:
+			return 0
+		}
+	})
+	return out
+}
+
+func (ml *multiLink) PathChanged() <-chan struct{} { return ml.statusCh }
 
 func (ml *multiLink) Receive(ctx context.Context) (contract.Packet, error) {
 	for {
@@ -409,6 +545,13 @@ func (ml *multiLink) Close() error {
 			mc.drainTimer = nil
 		}
 	}
+	for id, st := range ml.paths {
+		if st.Up {
+			st.Up = false
+			ml.paths[id] = st
+		}
+	}
+	ml.notifyStatus()
 	ml.mu.Unlock()
 	for _, mc := range conns {
 		if mc.closed.CompareAndSwap(false, true) {

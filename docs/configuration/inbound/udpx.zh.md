@@ -53,10 +53,24 @@
 | `listen` / `listen_port` | string / uint16 | 必填 | 监听地址与端口 |
 | `transport` | string | `"quic"` | 底层载体：`"quic"`（mTLS 1.3 QUIC）或 `"faketcp"`（Linux `AF_PACKET` FakeTCP） |
 | `cc` | string | `"cubic"` | 内层拥塞控制：`"cubic"` / `"bbr"` / `"brutal"`（2 MiB 固定窗口、丢包不降窗） |
-| `fec` | bool | `false` | 是否启用前向纠错（弱网/高并发小包建议开启） |
+| `fec` | bool | `false` | 是否启用前向纠错（弱网/高并发小包建议开启；固定模式为 8+1） |
+| `path_strategy` | string | `"round_robin"` | 多路径调度策略：`"round_robin"`（默认）或实验性 `"adaptive"` |
+| `fec_policy` | string | `"fixed"` | 前向纠错策略：`"fixed"`（默认）或实验性 `"auto"`；`"auto"` 必须同时设置 `"fec": true` |
+| `path_explore` | bool | `false` | 实验性已建立路径候选探索；仅 `path_strategy` 为 `"adaptive"` 且 `stripes >= 4` 时生效，默认关闭 |
 | `outer_cc` | bool | `false` | 仅 QUIC 模式：是否保留外层 QUIC 拥塞控制（默认关闭，交由内层控制） |
 | `psk` | string | FakeTCP 必填 | FakeTCP 预共享密钥（建议 32 字符以上随机串） |
 | `cipher` | string | `"chacha20-poly1305"` | FakeTCP AEAD 加密算法：`"chacha20-poly1305"` 或 `"aes-256-gcm"` |
 | `server_names` | []string | `[]` | FakeTCP TLS 1.3 伪装 SNI 白名单（空则不限制） |
 | `interface` / `local_ip` / `gateway_mac` | string | 自动发现 | FakeTCP 网卡、本地 IPv4、网关 MAC 手动覆盖 |
 | `certificate_path` / `key_path` / `ca_path` | string | QUIC 必填 | QUIC 模式双向 mTLS 1.3 证书、私钥与 CA 路径 |
+
+---
+
+## 多路径与自适应实验（默认关闭）
+
+入站与出站共享同一组实验配置字段，线上握手格式保持不变：
+
+- `path_strategy: "adaptive"` 需配合出站 `stripes >= 2` 生效，按路径独立执行质量采样、降级与受限试发；控制帧与 ACK 不受试发限速。
+- `fec_policy: "auto"` 要求 `fec: true`，由发送端按对端 ACK/重传反馈在关闭、8+1、6+2 间逐级切换；接收端仍兼容既有多级解码与迟到旧组，不需要额外配置。
+- `path_explore: true` 仅使用已经完成身份与地址验证的已建立 stripe，不新增连接；候选晋升后重置质量代次并冷却 30 秒。
+- 路径连接失败按代次隔离：单条 QUIC 连接关闭只停用对应路径，其余路径继续服务；全部连接关闭才回收会话。旧配置未填写新字段时行为与原先完全一致。

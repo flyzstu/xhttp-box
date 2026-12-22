@@ -125,3 +125,48 @@ type Transport interface {
 	ReceiveDatagram(context.Context) (uint32, []byte, error)
 	Close() error
 }
+
+// SendFailureKind classifies a path-scoped send failure so the session can
+// distinguish a temporary backpressure from a retired path or a fully closed
+// link without parsing error strings.
+type SendFailureKind uint8
+
+const (
+	SendFailureBackpressure SendFailureKind = iota + 1
+	SendFailurePath
+	SendFailureAllClosed
+)
+
+// PathSendError is a classified link write failure bound to one path and
+// connection generation. A stale generation lets the session ignore a late
+// failure from a connection that was already replaced.
+type PathSendError struct {
+	Kind       SendFailureKind
+	Path       uint16
+	Generation uint64
+	Err        error
+}
+
+func (e *PathSendError) Error() string {
+	if e == nil || e.Err == nil {
+		return "udpx: path send failed"
+	}
+	return e.Err.Error()
+}
+
+func (e *PathSendError) Unwrap() error { return e.Err }
+
+// PathStatus reports whether one path currently has an active connection.
+type PathStatus struct {
+	ID         uint16
+	Generation uint64
+	Up         bool
+}
+
+// PathStatusProvider is an optional PacketIO capability. A session uses it to
+// stop scheduling a path after a path-scoped send failure and to wake when a
+// replacement connection becomes available.
+type PathStatusProvider interface {
+	PathStatuses() []PathStatus
+	PathChanged() <-chan struct{}
+}

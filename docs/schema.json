@@ -6096,6 +6096,15 @@
             "fec": {
               "type": "boolean"
             },
+            "path_strategy": {
+              "type": "string"
+            },
+            "fec_policy": {
+              "type": "string"
+            },
+            "path_explore": {
+              "type": "boolean"
+            },
             "outer_cc": {
               "type": "boolean"
             },
@@ -10057,6 +10066,15 @@
               "type": "string"
             },
             "fec": {
+              "type": "boolean"
+            },
+            "path_strategy": {
+              "type": "string"
+            },
+            "fec_policy": {
+              "type": "string"
+            },
+            "path_explore": {
               "type": "boolean"
             },
             "outer_cc": {

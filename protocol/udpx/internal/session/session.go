@@ -9,6 +9,7 @@ package session
 
 import (
 	"context"
+	"errors"
 	"io"
 	"math"
 	"net"
@@ -95,6 +96,7 @@ const (
 	reqStats
 	reqConfigure
 	reqPresetReceive // test helper: seed a stream's receive state via the loop
+	reqQuality
 )
 
 // request is one goroutine-to-loop command. The loop replies exactly once
@@ -151,6 +153,7 @@ type sendJob struct {
 	body  wire.Body
 	size  int
 	pn    uint64 // allocated by the loop before the write
+	probe bool
 }
 
 type recvEvent struct {
@@ -232,12 +235,18 @@ type session struct {
 	lastPeerProgress time.Time
 	lastPingAt       time.Time
 
-	sendRecords   map[uint64]*sendRecord
-	recordList    []*sendRecord // insertion order for eviction
-	ops           []*op
-	earlyACKs     map[uint64]time.Time
-	inflight      int
-	inflightBytes int
+	pathCh          <-chan struct{}
+	quality         *qualityTracker
+	qualityExplicit bool
+	decisionAt      time.Time
+	fecPolicy       fecPolicy
+	fecAuto         *fecAutoState
+	sendRecords     map[uint64]*sendRecord
+	recordList      []*sendRecord // insertion order for eviction
+	ops             []*op
+	earlyACKs       map[uint64]time.Time
+	inflight        int
+	inflightBytes   int
 
 	sendBudgetUsed int
 	sendSegments   int
@@ -311,6 +320,7 @@ const (
 	timerPing
 	timerClose
 	timerDatagram
+	timerQuality
 )
 
 type openState struct {
@@ -375,6 +385,9 @@ func start(client bool, io contract.PacketIO, clock contract.Clock, m2 bool) *se
 		s.cc = p.cc
 		s.m2 = &experiment{current: p, routes: map[uint16]*route{0: p}, active: []*route{p}, enc: encoder{k: 8, r: 1}}
 		s.m2.used[0] = 1
+		if provider, ok := io.(contract.PathStatusProvider); ok {
+			s.pathCh = provider.PathChanged()
+		}
 	}
 	go s.run()
 	go s.readLoop()
@@ -384,6 +397,9 @@ func start(client bool, io contract.PacketIO, clock contract.Clock, m2 bool) *se
 
 func (s *session) run() {
 	defer close(s.done)
+	if s.pathCh != nil {
+		s.refreshPaths()
+	}
 	for {
 		select {
 		case <-s.ctx.Done():
@@ -391,6 +407,8 @@ func (s *session) run() {
 			return
 		case req := <-s.reqQ:
 			s.handleRequest(req)
+		case <-s.pathCh:
+			s.refreshPaths()
 		case ev := <-s.recvQ:
 			s.handleFrame(ev)
 		case err := <-s.sendDone:
@@ -507,6 +525,11 @@ func (s *session) dispatchSend(job sendJob) {
 		op:        job.op,
 		size:      job.size,
 		ccTracked: job.op.kind != opACK,
+		retrans:   job.op.retries > 0,
+	}
+	rec.probe = job.probe
+	if m, ok := job.body.(*wire.Member); ok && m.Index >= m.K {
+		rec.fecParity = true
 	}
 	rec.path = job.path
 	if s.m2 != nil {
@@ -606,6 +629,10 @@ func (s *session) evictRecords() {
 			}
 			rec.settled = true
 			rec.lost = true
+			if s.quality != nil {
+				s.quality.onEvict(rec, s.clock.Now())
+			}
+			s.adaptiveLoss(rec, s.clock.Now())
 			if rec.op != nil && !rec.op.done && !rec.op.transient && !rec.op.superseded {
 				o := rec.op
 				if o.retries >= maxRetries {
@@ -636,8 +663,7 @@ func (s *session) onSendResult(err error) {
 		} // Temporary write failure: undo only this send attempt. The op
 		// keeps its data and budget; rescheduling does not re-charge or
 		// consume a retry. No inflight record is created; the PN is not
-		// reused. A permanent link error terminates the path; M1 has one
-		// path, so the connection closes.
+		// reused.
 		delete(s.sendRecords, rec.pn)
 		delete(s.earlyACKs, rec.pn)
 		s.removeRecord(rec)
@@ -645,7 +671,21 @@ func (s *session) onSendResult(err error) {
 		if rec.op.transient {
 			rec.op.done = true
 		}
-		if E.IsClosedOrCanceled(err) {
+		var pathErr *contract.PathSendError
+		if errors.As(err, &pathErr) {
+			switch pathErr.Kind {
+			case contract.SendFailureAllClosed:
+				s.failConnection(E.Cause(err, "udpx: all paths closed"), wire.CloseNormal)
+			case contract.SendFailurePath:
+				s.pathUnavailable(rec.path, pathErr.Generation)
+			case contract.SendFailureBackpressure:
+				if rec.route != nil {
+					rec.route.retryAt = now.Add(minRTO)
+				}
+			}
+			return
+		}
+		if s.ctx.Err() != nil || E.IsClosedOrCanceled(err) {
 			s.failConnection(E.Cause(err, "udpx: link failed"), wire.CloseNormal)
 		}
 		return
@@ -674,6 +714,9 @@ func (s *session) onSendResult(err error) {
 	}
 	s.inflight++
 	s.inflightBytes += rec.size
+	if s.quality != nil {
+		s.quality.onSend(rec, now)
+	}
 	rec.controller(s).OnSent(contract.Sent{
 		Path:          rec.path,
 		PN:            rec.pn,
@@ -961,6 +1004,8 @@ func (s *session) handleRequest(req *request) {
 		}
 	case reqStats:
 		req.respond(s.snapshotStats())
+	case reqQuality:
+		req.respond(s.snapshotQuality())
 	case reqPresetReceive:
 		s.presetReceive(req)
 	}
@@ -1585,6 +1630,10 @@ func (s *session) settleAck(rec *sendRecord, now time.Time) {
 			})
 		}
 	}
+	if s.quality != nil {
+		s.quality.onAck(rec, rtt, now)
+	}
+	s.adaptiveAck(rec, rtt, now)
 	o := rec.op
 	// Only an ACK matching an inflight record or an unfinished, non-
 	// transient operation counts as valid peer progress.
@@ -1617,6 +1666,37 @@ func (s *session) settleAck(rec *sendRecord, now time.Time) {
 		o.release()
 		s.removeOp(o)
 		delete(s.refusedOpen, o.streamID)
+	}
+}
+
+func (s *session) snapshotQuality() QualityReport {
+	if s.quality == nil {
+		return QualityReport{}
+	}
+	now := s.clock.Now()
+	s.flushQuality(now)
+	rep := s.quality.report(now)
+	rep.Wait = s.quality.wait
+	rep.SwitchReason = s.quality.switchReason
+	return rep
+}
+
+// QualityReport returns the loop-owned quality snapshot.
+func (s *session) QualityReport() QualityReport {
+	if s.quality == nil && s.m2 == nil {
+		return QualityReport{}
+	}
+	req := &request{kind: reqQuality, reply: make(chan any, 1)}
+	select {
+	case s.reqQ <- req:
+		select {
+		case v := <-req.reply:
+			return v.(QualityReport)
+		case <-s.done:
+			return s.snapshotQuality()
+		}
+	case <-s.done:
+		return s.snapshotQuality()
 	}
 }
 
@@ -1729,6 +1809,10 @@ func (s *session) settleLoss(rec *sendRecord, now time.Time) {
 	rec.settled = true
 	wasInflight := rec.inflight
 	s.removeInflight(rec)
+	if s.quality != nil && rec.qTracked && !rec.qSettled && now.Sub(rec.at) >= s.pathRTO(rec.route) {
+		s.quality.onTimeout(rec, now)
+	}
+	s.adaptiveLoss(rec, now)
 	if rec.ccTracked {
 		rec.controller(s).OnLoss(contract.Feedback{
 			Packet: contract.Sent{Path: rec.path, PN: rec.pn, Size: rec.size, At: rec.at, InflightAfter: s.inflight},

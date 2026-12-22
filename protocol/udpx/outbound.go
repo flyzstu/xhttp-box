@@ -160,29 +160,32 @@ type OutboundOptions struct {
 }
 type client struct {
 	outbound.Adapter
-	cfg         *tls.Config
-	dial        N.Dialer
-	addr        M.Socksaddr
-	serverPorts []portSpan
-	fec         bool
-	outerCC     bool
-	cc          string
-	transport   string
-	psk         string
-	cipher      string
-	iface       string
-	localIP     string
-	gatewayMAC  string
-	serverName  string
-	fakeState   *fakeTCPClientState
-	poolSize    int
-	maxStreams  int
-	stripes     int
-	hopInterval time.Duration
-	active      sync.Map
-	hopCursor   atomic.Uint64
-	ctx         context.Context
-	cancel      context.CancelFunc
+	cfg          *tls.Config
+	dial         N.Dialer
+	addr         M.Socksaddr
+	serverPorts  []portSpan
+	fec          bool
+	outerCC      bool
+	cc           string
+	pathStrategy string
+	fecPolicy    string
+	pathExplore  bool
+	transport    string
+	psk          string
+	cipher       string
+	iface        string
+	localIP      string
+	gatewayMAC   string
+	serverName   string
+	fakeState    *fakeTCPClientState
+	poolSize     int
+	maxStreams   int
+	stripes      int
+	hopInterval  time.Duration
+	active       sync.Map
+	hopCursor    atomic.Uint64
+	ctx          context.Context
+	cancel       context.CancelFunc
 
 	poolMu   sync.Mutex
 	pool     []*pooledSession
@@ -202,6 +205,7 @@ type pooledSession struct {
 	streams   atomic.Int32
 	closed    atomic.Bool
 	openSem   chan struct{}
+	rotateMu  sync.Mutex
 }
 
 type pooledStream struct {
@@ -274,6 +278,9 @@ func RegisterOutbound(r *outbound.Registry) {
 		if err := validateTransport(o.Transport); err != nil {
 			return nil, err
 		}
+		if err := validateSecurity(o.Security); err != nil {
+			return nil, err
+		}
 		var cfg *tls.Config
 		if o.Transport != "faketcp" {
 			var err error
@@ -302,27 +309,30 @@ func RegisterOutbound(r *outbound.Registry) {
 			hopInterval = 0
 		}
 		return &client{
-			Adapter:     outbound.NewAdapterWithDialerOptions(Type, tag, []string{N.NetworkTCP, N.NetworkUDP}, o.DialerOptions),
-			cfg:         cfg,
-			dial:        d,
-			addr:        dst,
-			serverPorts: serverPorts,
-			fec:         o.FEC,
-			outerCC:     o.OuterCC,
-			cc:          o.CC,
-			transport:   o.Transport,
-			psk:         o.PSK,
-			cipher:      o.Cipher,
-			iface:       o.Interface,
-			localIP:     o.LocalIP,
-			gatewayMAC:  o.GatewayMAC,
-			serverName:  o.ServerName,
-			poolSize:    normalizePoolSize(o.PoolSize),
-			maxStreams:  normalizeMaxStreams(o.MaxStreamsPerSession),
-			stripes:     normalizeStripes(o.Stripes),
-			hopInterval: hopInterval,
-			ctx:         lifetime,
-			cancel:      cancel,
+			Adapter:      outbound.NewAdapterWithDialerOptions(Type, tag, []string{N.NetworkTCP, N.NetworkUDP}, o.DialerOptions),
+			cfg:          cfg,
+			dial:         d,
+			addr:         dst,
+			serverPorts:  serverPorts,
+			fec:          o.FEC,
+			outerCC:      o.OuterCC,
+			cc:           o.CC,
+			pathStrategy: o.PathStrategy,
+			fecPolicy:    o.FECPolicy,
+			pathExplore:  o.PathExplore,
+			transport:    o.Transport,
+			psk:          o.PSK,
+			cipher:       o.Cipher,
+			iface:        o.Interface,
+			localIP:      o.LocalIP,
+			gatewayMAC:   o.GatewayMAC,
+			serverName:   o.ServerName,
+			poolSize:     normalizePoolSize(o.PoolSize),
+			maxStreams:   normalizeMaxStreams(o.MaxStreamsPerSession),
+			stripes:      normalizeStripes(o.Stripes),
+			hopInterval:  hopInterval,
+			ctx:          lifetime,
+			cancel:       cancel,
 		}, nil
 	})
 }
@@ -348,6 +358,10 @@ func (c *client) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 func (c *client) poolSizeOrDefault() int   { return normalizePoolSize(c.poolSize) }
 func (c *client) maxStreamsOrDefault() int { return normalizeMaxStreams(c.maxStreams) }
 func (c *client) stripesOrDefault() int    { return normalizeStripes(c.stripes) }
+
+func (c *client) sessionConfig() Security {
+	return Security{PathStrategy: c.pathStrategy, FECPolicy: c.fecPolicy, PathExplore: c.pathExplore}
+}
 
 var socketRetireGrace = 15 * time.Second
 
@@ -742,6 +756,11 @@ func (c *client) connect(ctx context.Context, alpn string) (*quic.Conn, session.
 		q.CloseWithError(1, "setup failed")
 		return nil, nil, err
 	}
+	if err = configureSession(tr, c.sessionConfig()); err != nil {
+		_ = tr.Close()
+		q.CloseWithError(1, "setup failed")
+		return nil, nil, err
+	}
 	return q, tr, nil
 }
 
@@ -769,6 +788,11 @@ func (c *client) dialPooled(ctx context.Context) (*pooledSession, error) {
 		}
 		tr, err := newSession(link{q}, true, c.fec, c.cc)
 		if err != nil {
+			q.CloseWithError(1, "setup failed")
+			return nil, err
+		}
+		if err = configureSession(tr, c.sessionConfig()); err != nil {
+			_ = tr.Close()
 			q.CloseWithError(1, "setup failed")
 			return nil, err
 		}
@@ -844,6 +868,11 @@ func (c *client) dialPooled(ctx context.Context) (*pooledSession, error) {
 		return nil, err
 	}
 	if err = tr.SetActivePaths(stripes); err != nil {
+		_ = tr.Close()
+		ml.Close()
+		return nil, err
+	}
+	if err = configureSession(tr, c.sessionConfig()); err != nil {
 		_ = tr.Close()
 		ml.Close()
 		return nil, err
@@ -1020,6 +1049,10 @@ func (c *client) rotateStripe(ctx context.Context, ps *pooledSession, idx int) e
 	if ps.ml == nil || ps.closed.Load() {
 		return session.ErrBusy
 	}
+	if !ps.rotateMu.TryLock() {
+		return session.ErrBusy
+	}
+	defer ps.rotateMu.Unlock()
 	ps.qsMu.Lock()
 	if idx < 0 || idx >= len(ps.qs) || ps.qs[idx] == nil {
 		ps.qsMu.Unlock()

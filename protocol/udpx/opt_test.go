@@ -421,6 +421,36 @@ func TestStripesAndCleanup(t *testing.T) {
 	require.Eventually(t, func() bool { return runtime.NumGoroutine() <= baseline+4 }, 5*time.Second, 10*time.Millisecond)
 }
 
+func TestStripeSinglePathFailureRecovery(t *testing.T) {
+	sec := credentials(t)
+	srv := newUDPXServer(t, sec)
+	clientCtx, clientCancel := context.WithCancel(t.Context())
+	c := newUDPXClient(t, clientCtx, sec, srv.pc.LocalAddr(), func(c *client) {
+		c.poolSize = 1
+		c.maxStreams = 32
+		c.stripes = 3
+	})
+	t.Cleanup(func() {
+		clientCancel()
+		c.closePool()
+	})
+	dst := M.ParseSocksaddr("example.org:443")
+	conn, err := c.DialContext(clientCtx, "tcp", dst)
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, echoPayload(conn, []byte("before"), 10*time.Second))
+
+	c.poolMu.Lock()
+	require.Len(t, c.pool, 1)
+	ps := c.pool[0]
+	c.poolMu.Unlock()
+	ps.qs[0].CloseWithError(0, "path test failure")
+	require.Eventually(t, func() bool { return ps.ml.activeConnCount() == 2 }, 5*time.Second, 10*time.Millisecond)
+	payload := bytes.Repeat([]byte("after-path-failure"), 512)
+	require.NoError(t, echoPayload(conn, payload, 20*time.Second), "remaining stripes must keep the session alive")
+	require.False(t, ps.closed.Load())
+}
+
 func TestPortHoppingSustained(t *testing.T) {
 	oldGrace := socketRetireGrace
 	socketRetireGrace = 50 * time.Millisecond

@@ -50,6 +50,9 @@ func (s *session) nextTimerAt(now time.Time) (timerKind, time.Time) {
 			if !p.removeAt.IsZero() {
 				consider(timerPacing, p.removeAt)
 			}
+			if !p.retryAt.IsZero() {
+				consider(timerPacing, p.retryAt)
+			}
 			for _, g := range p.decoder.live {
 				consider(timerPacing, g.until)
 			}
@@ -67,6 +70,13 @@ func (s *session) nextTimerAt(now time.Time) (timerKind, time.Time) {
 	}
 	if at, ok := s.nextLossAt(); ok {
 		consider(timerLoss, at)
+	}
+	if s.qualityNeeded() {
+		at := s.decisionAt
+		if at.IsZero() {
+			at = now.Add(time.Second)
+		}
+		consider(timerQuality, at)
 	}
 	consider(timerPing, s.nextPingAt())
 	consider(timerClose, s.lastPeerProgress.Add(closeIdle))
@@ -126,7 +136,7 @@ func (s *session) onTimer() {
 		if !now.Before(s.nextPingAt()) {
 			s.lastPingAt = now
 			if !s.sending && s.inflight < maxInflight {
-				if ok, route, _ := s.allowSend(now, datagramBudget); ok {
+				if ok, route, _ := s.allowSend(now, datagramBudget, classControl); ok {
 					s.statPingsSent.Add(1)
 					o := &op{kind: opPing, body: wire.PingBody{}, transient: true}
 					s.dispatchSend(sendJob{op: o, body: o.body, size: wire.EncodedSize(o.body), route: route})
@@ -137,7 +147,29 @@ func (s *session) onTimer() {
 		if now.Sub(s.lastPeerProgress) >= closeIdle {
 			s.failConnection(E.New("udpx: idle timeout"), wire.CloseTimeout)
 		}
+	case timerQuality:
+		s.flushQuality(now)
+		s.decisionTick(now)
+		s.decisionAt = now.Add(time.Second)
 	}
+}
+
+// qualityNeeded reports whether adaptive decisions need a periodic tick.
+// Pure quality observation flushes on demand and never adds or shifts a
+// protocol timer.
+func (s *session) qualityNeeded() bool {
+	if s.m2 == nil {
+		return false
+	}
+	return s.m2.strategy != strategyRoundRobin || s.fecPolicy == fecPolicyAuto || s.m2.explore
+}
+
+func (s *session) decisionTick(now time.Time) {
+	if s.m2 == nil {
+		return
+	}
+	s.adaptiveTick(now)
+	s.fecTick(now)
 }
 
 // ---- scheduler ----
@@ -146,7 +178,46 @@ func (s *session) onTimer() {
 // multi-path mode it walks s.m2.active round-robin and returns the first
 // route whose congestion controller allows the send; otherwise it returns
 // the earliest pacing wait among the active paths.
-func (s *session) allowSend(now time.Time, size int) (bool, *route, time.Duration) {
+func routeAvailable(p *route, now time.Time) bool {
+	if p == nil || p.retired {
+		return false
+	}
+	if p.down {
+		return false
+	}
+	if !p.retryAt.IsZero() && now.Before(p.retryAt) {
+		return false
+	}
+	return true
+}
+
+func (s *session) allowSend(now time.Time, size int, class sendClass) (bool, *route, time.Duration) {
+	if s.m2 != nil && s.adaptiveOn() {
+		active := s.m2.active
+		n := len(active)
+		var minWait time.Duration
+		for i := range n {
+			idx := (s.m2.activeRR + i) % n
+			p := active[idx]
+			ok, wait := s.routeEligible(p, now, class)
+			if !ok {
+				if wait > 0 && (minWait == 0 || wait < minWait) {
+					minWait = wait
+				}
+				continue
+			}
+			ccOK, ccWait := p.cc.Allow(now, size, s.inflight)
+			if ccOK {
+				s.m2.activeRR = (idx + 1) % n
+				s.routeSelected(p, now, class)
+				return true, p, 0
+			}
+			if ccWait > 0 && (minWait == 0 || ccWait < minWait) {
+				minWait = ccWait
+			}
+		}
+		return false, nil, minWait
+	}
 	if s.m2 != nil && len(s.m2.active) > 1 {
 		active := s.m2.active
 		n := len(active)
@@ -154,6 +225,15 @@ func (s *session) allowSend(now time.Time, size int) (bool, *route, time.Duratio
 		for i := range n {
 			idx := (s.m2.activeRR + i) % n
 			p := active[idx]
+			if !routeAvailable(p, now) {
+				if !p.retryAt.IsZero() {
+					w := p.retryAt.Sub(now)
+					if w > 0 && (minWait == 0 || w < minWait) {
+						minWait = w
+					}
+				}
+				continue
+			}
 			ok, wait := p.cc.Allow(now, size, s.inflight)
 			if ok {
 				s.m2.activeRR = (idx + 1) % n
@@ -165,17 +245,59 @@ func (s *session) allowSend(now time.Time, size int) (bool, *route, time.Duratio
 		}
 		return false, nil, minWait
 	}
+	if s.m2 != nil && len(s.m2.active) == 1 {
+		p := s.m2.active[0]
+		if !routeAvailable(p, now) {
+			var wait time.Duration
+			if !p.retryAt.IsZero() && p.retryAt.After(now) {
+				wait = p.retryAt.Sub(now)
+			}
+			return false, nil, wait
+		}
+		ok, wait := p.cc.Allow(now, size, s.inflight)
+		return ok, nil, wait
+	}
 	ok, wait := s.cc.Allow(now, size, s.inflight)
 	return ok, nil, wait
 }
 
 // pacingWaitAt reports the earliest pacing wait across active paths without
-// advancing the round-robin cursor. Zero means a path can send now or is
-// blocked by the congestion window rather than pacing.
+// advancing the round-robin cursor or consuming probe/trial allowances. Zero
+// means a path can send now or is blocked by the congestion window rather
+// than pacing.
 func (s *session) pacingWaitAt(now time.Time, size int) time.Duration {
+	if s.m2 != nil && s.adaptiveOn() {
+		var minWait time.Duration
+		for _, p := range s.m2.active {
+			ok, wait := s.routeEligible(p, now, classData)
+			if !ok {
+				if wait > 0 && (minWait == 0 || wait < minWait) {
+					minWait = wait
+				}
+				continue
+			}
+			ccOK, ccWait := p.cc.Allow(now, size, s.inflight)
+			if ccOK {
+				return 0
+			}
+			if ccWait > 0 && (minWait == 0 || ccWait < minWait) {
+				minWait = ccWait
+			}
+		}
+		return minWait
+	}
 	if s.m2 != nil && len(s.m2.active) > 1 {
 		var minWait time.Duration
 		for _, p := range s.m2.active {
+			if !routeAvailable(p, now) {
+				if !p.retryAt.IsZero() {
+					w := p.retryAt.Sub(now)
+					if w > 0 && (minWait == 0 || w < minWait) {
+						minWait = w
+					}
+				}
+				continue
+			}
 			ok, wait := p.cc.Allow(now, size, s.inflight)
 			if ok {
 				return 0
@@ -185,6 +307,20 @@ func (s *session) pacingWaitAt(now time.Time, size int) time.Duration {
 			}
 		}
 		return minWait
+	}
+	if s.m2 != nil && len(s.m2.active) == 1 {
+		p := s.m2.active[0]
+		if !routeAvailable(p, now) {
+			if !p.retryAt.IsZero() && p.retryAt.After(now) {
+				return p.retryAt.Sub(now)
+			}
+			return 0
+		}
+		ok, wait := p.cc.Allow(now, size, s.inflight)
+		if ok {
+			return 0
+		}
+		return wait
 	}
 	ok, wait := s.cc.Allow(now, size, s.inflight)
 	if ok {
@@ -318,6 +454,7 @@ func (s *session) schedule() {
 	if s.sending || s.closed || s.shutdownDone {
 		return
 	}
+	s.retryFECRollback()
 	now := s.clock.Now()
 	s.purgeExpiredDatagrams(now)
 	// ACK-only replies never generate ACKs and bypass CC.
@@ -341,7 +478,7 @@ func (s *session) schedule() {
 		return
 	}
 	if s.m2 != nil && len(s.m2.parity) > 0 {
-		if ok, route, wait := s.allowSend(now, wire.ShardSize); ok {
+		if ok, route, wait := s.allowSend(now, wire.ShardSize, classControl); ok {
 			b := (*wire.Member)(&s.m2.parity[0])
 			s.m2.parity = s.m2.parity[1:]
 			s.dispatchSend(sendJob{op: &op{kind: opDatagram, transient: true}, body: b, size: wire.ShardSize, route: route})
@@ -406,7 +543,11 @@ func (s *session) schedule() {
 		if s.m2 != nil && s.m2.enc.k != 0 && c.job.op.kind == opStream && !c.job.op.sentOnce {
 			size = wire.ShardSize
 		}
-		ok, route, wait := s.allowSend(now, size)
+		class := classControl
+		if c.job.op.kind == opStream || c.job.op.kind == opDatagram {
+			class = classData
+		}
+		ok, route, wait := s.allowSend(now, size, class)
 		if !ok {
 			if wait > 0 && (pacingWait == 0 || wait < pacingWait) {
 				pacingWait = wait
@@ -426,11 +567,17 @@ func (s *session) schedule() {
 			}
 		}
 		job.route = route
+		if class == classData && s.adaptiveOn() && route.adaptive.mode == adaptiveDegraded {
+			job.probe = true
+		}
 		s.dispatchSend(job)
 		return
 	}
 	if pacingWait > 0 {
 		// Retain the pacing deadline even if clock advances before armTimer.
+		if s.pacingAt.IsZero() && s.quality != nil {
+			s.quality.addWait(pacingWait)
+		}
 		s.pacingAt = now.Add(pacingWait)
 	}
 }

@@ -59,6 +59,7 @@ type op struct {
 	expiry         time.Time // datagram send expiry
 
 	releaseBudget func() // called exactly once via release
+	qDelivered    bool
 }
 
 func (o *op) release() {
@@ -76,18 +77,28 @@ func (o *op) release() {
 // for ACK frames: they are neither acknowledged nor counted in the
 // congestion window (prototype §3).
 type sendRecord struct {
-	path      uint16
-	route     *route
-	pn        uint64
-	sendSeq   uint64 // per-path successful-send order for loss detection
-	op        *op
-	size      int
-	at        time.Time
-	inflight  bool
-	lost      bool
-	acked     bool
-	settled   bool
-	ccTracked bool
+	path            uint16
+	route           *route
+	pn              uint64
+	sendSeq         uint64 // per-path successful-send order for loss detection
+	op              *op
+	size            int
+	at              time.Time
+	inflight        bool
+	lost            bool
+	acked           bool
+	settled         bool
+	ccTracked       bool
+	qTracked        bool
+	qSettled        bool
+	qTimedOut       bool
+	qLate           bool
+	qEarly          bool
+	retrans         bool
+	fecParity       bool
+	probe           bool
+	probeSettled    bool
+	adaptiveSettled bool
 }
 
 // fixedWindowCC is the M1 baseline congestion control: a fixed 10×1200B

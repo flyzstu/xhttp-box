@@ -22,13 +22,31 @@ type PathEvent struct {
 type route struct {
 	recent         []uint64
 	id             uint16
+	generation     uint64
 	cc             contract.CongestionControl
 	srtt, variance time.Duration
 	decoder        decoder
 	outstanding    int
 	retired        bool
 	removeAt       time.Time
+	down           bool
+	retryAt        time.Time
+	adaptive       routeAdaptive
 }
+
+type pathStrategy uint8
+
+const (
+	strategyRoundRobin pathStrategy = iota
+	strategyAdaptive
+)
+
+type fecPolicy uint8
+
+const (
+	fecPolicyFixed fecPolicy = iota
+	fecPolicyAuto
+)
 
 func newRoute(id uint16) *route {
 	return newRouteWithCC(id, "")
@@ -59,6 +77,11 @@ type experiment struct {
 	recovered         uint64
 	enc               encoder
 	parity            []contract.Shard
+	strategy          pathStrategy
+	explore           bool
+	exploreInit       bool
+	exploreCandidate  *route
+	exploreCooldown   time.Time
 }
 type Experiment interface {
 	contract.Transport
@@ -67,6 +90,90 @@ type Experiment interface {
 	SetActivePaths(count int) error
 	SetCC(name string) error
 	SetZeroRTTOpen(enabled bool) error
+	SetQuality(enabled bool) error
+	QualityReport() QualityReport
+	SetPathStrategy(name string) error
+	SetPathExplore(enabled bool) error
+	SetFECPolicy(name string) error
+}
+
+// SetPathStrategy selects the outbound multipath scheduling policy. The
+// default round_robin preserves the existing behavior; adaptive is
+// experimental and opt-in.
+func (s *session) SetPathStrategy(name string) error {
+	return s.configure(func() error {
+		switch name {
+		case "", "round_robin":
+			s.m2.strategy = strategyRoundRobin
+			s.m2.explore = false
+			s.m2.exploreCandidate = nil
+		case "adaptive":
+			s.m2.strategy = strategyAdaptive
+		default:
+			return wire.ErrMalformed
+		}
+		s.activateAdaptive()
+		return nil
+	})
+}
+
+// SetPathExplore enables the independent candidate-path experiment. It only
+// applies to established stripes (no wire extension) and is disabled
+// automatically when fewer than four paths are available.
+func (s *session) SetPathExplore(enabled bool) error {
+	return s.configure(func() error {
+		if !enabled {
+			s.clearExplore()
+			s.m2.explore = false
+			return nil
+		}
+		if s.m2.strategy != strategyAdaptive {
+			return wire.ErrMalformed
+		}
+		s.m2.explore = true
+		s.activateAdaptive()
+		return nil
+	})
+}
+
+// SetFECPolicy selects fixed (default) or adaptive FEC tier selection.
+func (s *session) SetFECPolicy(name string) error {
+	return s.configure(func() error {
+		switch name {
+		case "", "fixed":
+			s.fecPolicy = fecPolicyFixed
+			s.fecAuto = nil
+		case "auto":
+			now := s.clock.Now()
+			s.fecPolicy = fecPolicyAuto
+			s.fecAuto = newFECAutoState(now)
+			if s.quality == nil {
+				s.quality = newQualityTracker(now)
+			}
+			s.decisionAt = now.Add(time.Second)
+		default:
+			return wire.ErrMalformed
+		}
+		return nil
+	})
+}
+
+// SetQuality toggles loop-owned quality accounting. It does not alter
+// scheduling, packet numbers or timers.
+func (s *session) SetQuality(enabled bool) error {
+	return s.configure(func() error {
+		if !enabled {
+			s.quality = nil
+			s.qualityExplicit = false
+			s.decisionAt = time.Time{}
+			return nil
+		}
+		if s.quality == nil {
+			s.quality = newQualityTracker(s.clock.Now())
+		}
+		s.qualityExplicit = true
+		return nil
+	})
 }
 
 func NewM2(client bool, link contract.PacketIO, clock contract.Clock) Experiment {
@@ -145,8 +252,72 @@ func (s *session) SetActivePaths(count int) error {
 		}
 		m.active = active
 		m.activeRR = 0
+		s.refreshPaths()
+		s.activateAdaptive()
 		return nil
 	})
+}
+
+// refreshPaths applies the link's advertised connection generations to the
+// route table. A down path stays in routes (it can still receive on a draining
+// connection) but is excluded from scheduling until a newer generation is up.
+func (s *session) refreshPaths() {
+	if s.m2 == nil {
+		return
+	}
+	provider, ok := s.io.(contract.PathStatusProvider)
+	if !ok {
+		return
+	}
+	for _, st := range provider.PathStatuses() {
+		p := s.m2.routes[st.ID]
+		if p == nil {
+			continue
+		}
+		if st.Generation < p.generation {
+			continue
+		}
+		if st.Generation == p.generation {
+			if !st.Up {
+				p.down = true
+			}
+			continue
+		}
+		old := p.generation
+		p.generation = st.Generation
+		p.down = !st.Up
+		if st.Up {
+			p.retryAt = time.Time{}
+		}
+		if old != 0 {
+			// A replaced connection starts with fresh path samples.
+			p.adaptive = routeAdaptive{}
+			if s.quality != nil {
+				s.quality.resetPath(p.id, st.Generation)
+			}
+		} else if s.quality != nil {
+			s.quality.setPathGeneration(p.id, st.Generation)
+		}
+	}
+}
+
+// pathUnavailable applies a classified send failure unless the route already
+// moved on to a newer connection generation.
+func (s *session) pathUnavailable(path uint16, generation uint64) {
+	if s.m2 == nil {
+		return
+	}
+	p := s.m2.routes[path]
+	if p == nil {
+		return
+	}
+	if generation < p.generation {
+		return
+	}
+	if generation > p.generation {
+		p.generation = generation
+	}
+	p.down = true
 }
 func (s *session) configure(fn func() error) error {
 	req := &request{kind: reqConfigure, change: fn, reply: make(chan any, 1)}
@@ -206,7 +377,11 @@ func (s *session) move(e PathEvent) error {
 	m.generation = e.Generation
 	m.used[e.ID/64] |= mask
 	m.current = newRoute(e.ID)
+	m.current.generation = e.Generation
 	m.routes[e.ID] = m.current
+	if s.quality != nil {
+		s.quality.resetPath(e.ID, e.Generation)
+	}
 	s.cc = m.current.cc
 	if len(m.active) <= 1 {
 		m.active = []*route{m.current}

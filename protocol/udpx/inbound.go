@@ -32,22 +32,25 @@ type InboundOptions struct {
 }
 type server struct {
 	inbound.Adapter
-	ctx         context.Context
-	listener    *listener.Listener
-	router      adapter.ConnectionRouterEx
-	cfg         *tls.Config
-	fec         bool
-	outerCC     bool
-	cc          string
-	transport   string
-	psk         string
-	cipher      string
-	iface       string
-	localIP     string
-	gatewayMAC  string
-	serverNames []string
-	listenIP    string
-	listenPort  uint16
+	ctx          context.Context
+	listener     *listener.Listener
+	router       adapter.ConnectionRouterEx
+	cfg          *tls.Config
+	fec          bool
+	outerCC      bool
+	cc           string
+	pathStrategy string
+	fecPolicy    string
+	pathExplore  bool
+	transport    string
+	psk          string
+	cipher       string
+	iface        string
+	localIP      string
+	gatewayMAC   string
+	serverNames  []string
+	listenIP     string
+	listenPort   uint16
 
 	stripeMu     sync.Mutex
 	stripeGroups map[[16]byte]*stripeGroup
@@ -61,6 +64,9 @@ type stripeGroup struct {
 func RegisterInbound(r *inbound.Registry) {
 	inbound.Register[InboundOptions](r, Type, func(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, o InboundOptions) (adapter.Inbound, error) {
 		if err := validateTransport(o.Transport); err != nil {
+			return nil, err
+		}
+		if err := validateSecurity(o.Security); err != nil {
 			return nil, err
 		}
 		var cfg *tls.Config
@@ -78,23 +84,26 @@ func RegisterInbound(r *inbound.Registry) {
 			listenIP = o.Listen.Build(netip.IPv4Unspecified()).String()
 		}
 		return &server{
-			Adapter:     inbound.NewAdapter(Type, tag),
-			ctx:         ctx,
-			router:      router,
-			cfg:         cfg,
-			fec:         o.FEC,
-			outerCC:     o.OuterCC,
-			cc:          o.CC,
-			transport:   o.Transport,
-			psk:         o.PSK,
-			cipher:      o.Cipher,
-			iface:       o.Interface,
-			localIP:     o.LocalIP,
-			gatewayMAC:  o.GatewayMAC,
-			serverNames: o.ServerNames,
-			listenIP:    listenIP,
-			listenPort:  o.ListenPort,
-			listener:    listener.New(listener.Options{Context: ctx, Logger: logger, Listen: o.ListenOptions}),
+			Adapter:      inbound.NewAdapter(Type, tag),
+			ctx:          ctx,
+			router:       router,
+			cfg:          cfg,
+			fec:          o.FEC,
+			outerCC:      o.OuterCC,
+			cc:           o.CC,
+			pathStrategy: o.PathStrategy,
+			fecPolicy:    o.FECPolicy,
+			pathExplore:  o.PathExplore,
+			transport:    o.Transport,
+			psk:          o.PSK,
+			cipher:       o.Cipher,
+			iface:        o.Interface,
+			localIP:      o.LocalIP,
+			gatewayMAC:   o.GatewayMAC,
+			serverNames:  o.ServerNames,
+			listenIP:     listenIP,
+			listenPort:   o.ListenPort,
+			listener:     listener.New(listener.Options{Context: ctx, Logger: logger, Listen: o.ListenOptions}),
 		}, nil
 	})
 }
@@ -143,6 +152,11 @@ func (s *server) serve(q *quic.Conn) {
 			q.CloseWithError(1, "setup failed")
 			return
 		}
+		if err = configureSession(tr, s.sessionConfig()); err != nil {
+			_ = tr.Close()
+			q.CloseWithError(1, "setup failed")
+			return
+		}
 		p := newPacketConn(link{q}, tr)
 		p.SetReadDeadline(time.Now().Add(setupTimeout))
 		conn := p
@@ -163,10 +177,19 @@ func (s *server) serve(q *quic.Conn) {
 			q.CloseWithError(1, "setup failed")
 			return
 		}
+		if err = configureSession(tr, s.sessionConfig()); err != nil {
+			_ = tr.Close()
+			q.CloseWithError(1, "setup failed")
+			return
+		}
 		s.serveTCPStreams(ctx, q.RemoteAddr(), tr)
 		return
 	}
 	s.attachStripe(q, info, ctx)
+}
+
+func (s *server) sessionConfig() Security {
+	return Security{PathStrategy: s.pathStrategy, FECPolicy: s.fecPolicy, PathExplore: s.pathExplore}
 }
 
 func (s *server) serveTCPStreams(ctx context.Context, source net.Addr, tr session.Experiment) {
@@ -212,6 +235,12 @@ func (s *server) attachStripe(q *quic.Conn, info handshakeInfo, ctx context.Cont
 		return
 	}
 	if err = tr.SetActivePaths(int(info.stripeTotal)); err != nil {
+		_ = tr.Close()
+		ml.Close()
+		q.CloseWithError(1, "setup failed")
+		return
+	}
+	if err = configureSession(tr, s.sessionConfig()); err != nil {
 		_ = tr.Close()
 		ml.Close()
 		q.CloseWithError(1, "setup failed")
