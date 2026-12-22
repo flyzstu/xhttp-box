@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	quiccongestion "github.com/sagernet/quic-go/congestion"
 	"github.com/sagernet/sing-box/protocol/udpx/internal/contract"
 	"github.com/sagernet/sing-box/protocol/udpx/internal/link"
 	"github.com/sagernet/sing-box/protocol/udpx/internal/wire"
@@ -271,4 +272,190 @@ func TestSessionMarksControlFrameLoss(t *testing.T) {
 			return f.Control && f.Packet.Size <= 66
 		})
 	}, 20*time.Millisecond, 400)
+}
+
+type leastUnackedSpy struct {
+	bbrQuicheSender
+	lost []quiccongestion.PacketNumber
+}
+
+func (s *leastUnackedSpy) OnPacketsLost(pn quiccongestion.PacketNumber) {
+	s.lost = append(s.lost, pn)
+	s.bbrQuicheSender.OnPacketsLost(pn)
+}
+
+func checkQuicheHeap(t *testing.T, c *bbrQuiche) {
+	t.Helper()
+	require.Len(t, c.heap, len(c.packets), "heap and inflight map must stay in sync")
+	if len(c.packets) == 0 {
+		require.Empty(t, c.heap)
+		return
+	}
+	minSeq := uint64(0)
+	for _, p := range c.packets {
+		if minSeq == 0 || p.senderPN < minSeq {
+			minSeq = p.senderPN
+		}
+	}
+	require.Equal(t, minSeq, c.heap[0].senderPN, "heap root must be the least unacked sender PN")
+	for i, e := range c.heap {
+		p, ok := c.packets[e.pn]
+		require.True(t, ok)
+		require.Equal(t, i, p.heapIndex)
+		require.Equal(t, p.pn, e.pn)
+		require.Equal(t, p.senderPN, e.senderPN)
+		if i > 0 {
+			parent := (i - 1) / 2
+			require.LessOrEqual(t, c.heap[parent].senderPN, e.senderPN, "heap order violated at %d", i)
+		}
+	}
+}
+
+func TestBBRQuicheLeastUnackedWithSparseOutOfOrderFeedback(t *testing.T) {
+	c := newBBRQuiche()
+	spy := &leastUnackedSpy{bbrQuicheSender: c.sender}
+	c.sender = spy
+	now := testTime()
+	sent := func(pn uint64, control bool) contract.Sent {
+		p := contract.Sent{Path: 2, PN: pn, Size: 1200, At: now, Control: control}
+		c.OnSent(p)
+		now = now.Add(time.Millisecond)
+		return p
+	}
+	// Sparse PNs, as allocated by the multi-path scheduler; include a control
+	// frame in the middle.
+	p3 := sent(3, false)
+	p11 := sent(11, false)
+	p25 := sent(25, true)
+	p40 := sent(40, false)
+	checkQuicheHeap(t, c)
+	require.Len(t, c.heap, 4)
+
+	c.OnAck(contract.Feedback{Packet: p11, Now: now, RTT: 100 * time.Millisecond})
+	checkQuicheHeap(t, c)
+	// p3 is the earliest sender sequence (1); p11's dense sequence (2) is
+	// removed, so the least unacked sender PN stays 1.
+	require.Equal(t, []quiccongestion.PacketNumber{1}, spy.lost)
+
+	// Duplicate and unknown feedback must not touch the heap or resample.
+	before := len(spy.lost)
+	c.OnAck(contract.Feedback{Packet: p11, Now: now, RTT: 100 * time.Millisecond})
+	c.OnLoss(contract.Feedback{Packet: contract.Sent{PN: 99, Size: 1200}, Now: now})
+	require.Equal(t, before, len(spy.lost))
+	checkQuicheHeap(t, c)
+
+	c.OnLoss(contract.Feedback{Packet: p25, Now: now})
+	checkQuicheHeap(t, c)
+	require.Equal(t, quiccongestion.PacketNumber(1), spy.lost[len(spy.lost)-1])
+
+	// Acking the earliest sequence advances the least-unacked to the next
+	// outstanding dense sender PN (4 for p40) without scanning sparse gaps.
+	c.OnAck(contract.Feedback{Packet: p3, Now: now, RTT: 100 * time.Millisecond})
+	checkQuicheHeap(t, c)
+	require.Equal(t, quiccongestion.PacketNumber(4), spy.lost[len(spy.lost)-1])
+
+	// Late ack for the lost copy is ignored; duplicate loss is ignored.
+	before = len(spy.lost)
+	c.OnAck(contract.Feedback{Packet: p25, Now: now, RTT: 100 * time.Millisecond})
+	c.OnLoss(contract.Feedback{Packet: p40, Now: now})
+	require.Equal(t, before+1, len(spy.lost))
+	c.OnLoss(contract.Feedback{Packet: p40, Now: now})
+	require.Equal(t, before+1, len(spy.lost))
+	require.Empty(t, c.packets)
+	require.Empty(t, c.heap)
+	require.Zero(t, c.inflight)
+	require.Equal(t, quiccongestion.PacketNumber(5), spy.lost[len(spy.lost)-1],
+		"empty path must clear sampler states through maxSenderPN+1")
+}
+
+func TestBBRQuicheSparseCrossPathGapDoesNotAllocate(t *testing.T) {
+	c := newBBRQuiche()
+	spy := &leastUnackedSpy{bbrQuicheSender: c.sender}
+	c.sender = spy
+	now := testTime()
+	p1 := contract.Sent{Path: 1, PN: 1, Size: 1200, At: now}
+	c.OnSent(p1)
+	// Ten million global PNs consumed by other paths while this path had p1
+	// outstanding: its next external PN is huge, but the sender-facing
+	// sequence must stay dense so sing-quic's gap-filling sampler does not
+	// allocate one queue slot per skipped global PN.
+	const gap = uint64(10_000_000)
+	p2 := contract.Sent{Path: 1, PN: gap + 2, Size: 1200, At: now.Add(time.Millisecond)}
+	start := time.Now()
+	c.OnSent(p2)
+	require.Less(t, time.Since(start), time.Second,
+		"sparse cross-path PN gap must not allocate per-gap sender state")
+	require.Equal(t, uint64(2), c.nextSenderPN)
+	checkQuicheHeap(t, c)
+
+	c.OnAck(contract.Feedback{Packet: p1, Now: now.Add(100 * time.Millisecond), RTT: 100 * time.Millisecond})
+	require.Equal(t, quiccongestion.PacketNumber(2), spy.lost[len(spy.lost)-1])
+	c.OnAck(contract.Feedback{Packet: p2, Now: now.Add(200 * time.Millisecond), RTT: 100 * time.Millisecond})
+	require.Equal(t, quiccongestion.PacketNumber(3), spy.lost[len(spy.lost)-1])
+	require.Empty(t, c.packets)
+	require.Empty(t, c.heap)
+}
+
+func TestBBRQuicheHeapRandomFeedback(t *testing.T) {
+	c := newBBRQuiche()
+	now := testTime()
+	outstanding := make(map[uint64]contract.Sent)
+	settled := make([]contract.Sent, 0, 4096)
+	var nextPN uint64
+	randState := uint64(0x9e3779b97f4a7c15)
+	nextRand := func() uint64 {
+		randState ^= randState << 7
+		randState ^= randState >> 9
+		return randState
+	}
+	for step := range 8000 {
+		if len(outstanding) < 512 && (len(outstanding) == 0 || nextRand()%3 != 0) {
+			nextPN += 1 + nextRand()%32 // sparse across paths
+			p := contract.Sent{Path: uint16(nextRand() % 4), PN: nextPN, Size: 32 + int(nextRand()%1200), At: now, Control: nextRand()%5 == 0}
+			c.OnSent(p)
+			outstanding[p.PN] = p
+			now = now.Add(time.Microsecond)
+			continue
+		}
+		var p contract.Sent
+		if len(settled) > 0 && nextRand()%10 == 0 {
+			// Duplicate/late feedback for an already settled record.
+			p = settled[nextRand()%uint64(len(settled))]
+		} else if len(outstanding) > 0 {
+			for _, p = range outstanding {
+				break
+			}
+			delete(outstanding, p.PN)
+			if len(settled) < 4096 {
+				settled = append(settled, p)
+			}
+		} else {
+			continue
+		}
+		c.OnAck(contract.Feedback{Packet: p, Now: now, RTT: 100 * time.Millisecond})
+		if nextRand()%2 == 0 && len(outstanding) > 0 {
+			var lost contract.Sent
+			for _, lost = range outstanding {
+				break
+			}
+			delete(outstanding, lost.PN)
+			if len(settled) < 4096 {
+				settled = append(settled, lost)
+			}
+			c.OnLoss(contract.Feedback{Packet: lost, Now: now, SRTT: 100 * time.Millisecond})
+		}
+		now = now.Add(time.Microsecond)
+		if step%97 == 0 {
+			checkQuicheHeap(t, c)
+		}
+	}
+	checkQuicheHeap(t, c)
+	for _, p := range outstanding {
+		c.OnLoss(contract.Feedback{Packet: p, Now: now})
+	}
+	require.Empty(t, c.packets)
+	require.Empty(t, c.heap)
+	require.Zero(t, c.inflight)
+	require.Zero(t, c.dataInflight)
+	require.Zero(t, c.controlInflight)
 }

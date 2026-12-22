@@ -76,9 +76,17 @@ func (s *quicheRTTStats) SetInitialRTT(t time.Duration) {
 }
 
 type bbrQuichePacket struct {
-	size    int
-	control bool
-	sent    monotime.Time
+	pn        uint64
+	senderPN  uint64 // dense per-path sequence handed to the BBR sender
+	size      int
+	control   bool
+	sent      monotime.Time
+	heapIndex int
+}
+
+type bbrQuicheHeapEntry struct {
+	senderPN uint64
+	pn       uint64
 }
 
 // bbrQuiche adapts the QUICHE-derived BBR from sing-quic congestion_meta2 to
@@ -99,10 +107,21 @@ type bbrQuiche struct {
 	dataInflight    int // bytes in flight reported to the BBR sender
 	controlInflight int
 	packets         map[uint64]bbrQuichePacket
+	// heap orders the outstanding packets by dense per-path senderPN, so
+	// least-unacked lookup is O(1) instead of scanning every inflight packet
+	// on each ACK/Loss. Every packet lives in both structures while in flight;
+	// settle removes it from both, keeping memory bounded by the window.
+	// External UDPX PNs are global and sparse across paths; handing them
+	// directly to the BBR sender would make its gap-filling packet queue
+	// allocate one slot per skipped global PN. A dense per-path sequence
+	// keeps that queue bounded while the map/feedback still use the external PN.
+	// Storing entries (not pointers) avoids one allocation per sent packet; the
+	// map value carries the heap index.
+	heap []bbrQuicheHeapEntry
 
 	lastActivity time.Time
 	idleMarked   bool
-	maxSentPN    uint64
+	nextSenderPN uint64
 }
 
 const bbrQuicheIdleThreshold = time.Second
@@ -179,22 +198,93 @@ func (a *bbrQuiche) OnSent(p contract.Sent) {
 		sent = a.lastSent
 	}
 	a.lastSent = sent
-	if p.PN > a.maxSentPN {
-		a.maxSentPN = p.PN
-	}
+	a.nextSenderPN++
+	senderPN := a.nextSenderPN
 	// Pass the data-only in-flight before this packet; the sender stores its
 	// own state and adds this packet when it later processes feedback.
 	a.sender.OnPacketSent(sent, quiccongestion.ByteCount(a.dataInflight),
-		quiccongestion.PacketNumber(p.PN), quiccongestion.ByteCount(p.Size), true)
+		quiccongestion.PacketNumber(senderPN), quiccongestion.ByteCount(p.Size), true)
 	a.inflight += p.Size
 	if p.Control {
 		a.controlInflight += p.Size
 	} else {
 		a.dataInflight += p.Size
 	}
-	a.packets[p.PN] = bbrQuichePacket{size: p.Size, control: p.Control, sent: sent}
+	a.packets[p.PN] = bbrQuichePacket{pn: p.PN, senderPN: senderPN, size: p.Size, control: p.Control, sent: sent, heapIndex: len(a.heap)}
+	a.heapPush(bbrQuicheHeapEntry{senderPN: senderPN, pn: p.PN})
 	a.lastActivity = p.At
 	a.idleMarked = false
+}
+
+func (a *bbrQuiche) heapPush(e bbrQuicheHeapEntry) {
+	a.heap = append(a.heap, e)
+	a.heapSiftUp(len(a.heap) - 1)
+}
+
+func (a *bbrQuiche) heapSiftUp(i int) {
+	for i > 0 {
+		parent := (i - 1) / 2
+		if a.heap[parent].senderPN <= a.heap[i].senderPN {
+			return
+		}
+		a.heapSwap(parent, i)
+		i = parent
+	}
+}
+
+func (a *bbrQuiche) heapSiftDown(i int) {
+	n := len(a.heap)
+	for {
+		left := 2*i + 1
+		if left >= n {
+			return
+		}
+		smallest := left
+		if right := left + 1; right < n && a.heap[right].senderPN < a.heap[left].senderPN {
+			smallest = right
+		}
+		if a.heap[i].senderPN <= a.heap[smallest].senderPN {
+			return
+		}
+		a.heapSwap(i, smallest)
+		i = smallest
+	}
+}
+
+func (a *bbrQuiche) heapSwap(i, j int) {
+	ei, ej := a.heap[i], a.heap[j]
+	a.heap[i], a.heap[j] = ej, ei
+	vi := a.packets[ei.pn]
+	vi.heapIndex = j
+	a.packets[ei.pn] = vi
+	vj := a.packets[ej.pn]
+	vj.heapIndex = i
+	a.packets[ej.pn] = vj
+}
+
+func (a *bbrQuiche) heapRemove(pn uint64) {
+	entry, ok := a.packets[pn]
+	if !ok {
+		return
+	}
+	i := entry.heapIndex
+	last := len(a.heap) - 1
+	if i != last {
+		moved := a.heap[last]
+		a.heap[i] = moved
+		movedEntry := a.packets[moved.pn]
+		movedEntry.heapIndex = i
+		a.packets[moved.pn] = movedEntry
+		if i > 0 && moved.senderPN < a.heap[(i-1)/2].senderPN {
+			a.heapSiftUp(i)
+		} else {
+			a.heapSiftDown(i)
+		}
+	}
+	a.heap = a.heap[:last]
+	if last == 0 {
+		a.heap = nil
+	}
 }
 
 func (a *bbrQuiche) settle(pn uint64) (bbrQuichePacket, bool) {
@@ -202,6 +292,7 @@ func (a *bbrQuiche) settle(pn uint64) (bbrQuichePacket, bool) {
 	if !ok {
 		return bbrQuichePacket{}, false
 	}
+	a.heapRemove(pn)
 	delete(a.packets, pn)
 	a.inflight -= p.size
 	if a.inflight < 0 {
@@ -222,13 +313,13 @@ func (a *bbrQuiche) settle(pn uint64) (bbrQuichePacket, bool) {
 }
 
 // notifyLeastUnacked ends a congestion event the way quiche does, removing
-// obsolete sampler states below the smallest outstanding packet number.
+// obsolete sampler states below the smallest outstanding sender packet number.
+// The min-heap keeps this O(1) per feedback event; when nothing is in flight
+// the historical maxSent+1 sentinel clears the sampler.
 func (a *bbrQuiche) notifyLeastUnacked() {
-	least := a.maxSentPN + 1
-	for pn := range a.packets {
-		if pn < least {
-			least = pn
-		}
+	least := a.nextSenderPN + 1
+	if len(a.heap) > 0 {
+		least = a.heap[0].senderPN
 	}
 	if least == 0 {
 		least = 1
@@ -255,7 +346,7 @@ func (a *bbrQuiche) OnAck(f contract.Feedback) {
 	if p.control {
 		// Control frames consume pacing budget and window, but must not
 		// produce bandwidth samples or cut the window.
-		a.sender.OnPacketNeutered(quiccongestion.PacketNumber(f.Packet.PN))
+		a.sender.OnPacketNeutered(quiccongestion.PacketNumber(p.senderPN))
 		a.notifyLeastUnacked()
 		return
 	}
@@ -265,7 +356,7 @@ func (a *bbrQuiche) OnAck(f contract.Feedback) {
 	}
 	prior := quiccongestion.ByteCount(a.dataInflight + p.size)
 	a.sender.OnCongestionEventEx(prior, now, []quiccongestion.AckedPacketInfo{{
-		PacketNumber: quiccongestion.PacketNumber(f.Packet.PN),
+		PacketNumber: quiccongestion.PacketNumber(p.senderPN),
 		BytesAcked:   quiccongestion.ByteCount(p.size),
 		ReceivedTime: now,
 		SentTime:     p.sent,
@@ -283,7 +374,7 @@ func (a *bbrQuiche) OnLoss(f contract.Feedback) {
 		a.rtt.smoothedRTT = f.SRTT
 	}
 	if p.control {
-		a.sender.OnPacketNeutered(quiccongestion.PacketNumber(f.Packet.PN))
+		a.sender.OnPacketNeutered(quiccongestion.PacketNumber(p.senderPN))
 		a.notifyLeastUnacked()
 		return
 	}
@@ -293,7 +384,7 @@ func (a *bbrQuiche) OnLoss(f contract.Feedback) {
 	}
 	prior := quiccongestion.ByteCount(a.dataInflight + p.size)
 	a.sender.OnCongestionEventEx(prior, now, nil, []quiccongestion.LostPacketInfo{{
-		PacketNumber: quiccongestion.PacketNumber(f.Packet.PN),
+		PacketNumber: quiccongestion.PacketNumber(p.senderPN),
 		BytesLost:    quiccongestion.ByteCount(p.size),
 	}})
 	a.notifyLeastUnacked()
