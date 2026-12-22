@@ -114,8 +114,9 @@ func TestSessionMarksControlFrameFeedback(t *testing.T) {
 }
 
 type feedbackSpy struct {
-	mu   sync.Mutex
-	acks []contract.Feedback
+	mu     sync.Mutex
+	acks   []contract.Feedback
+	losses []contract.Feedback
 }
 
 func (s *feedbackSpy) Allow(time.Time, int, int) (bool, time.Duration) { return true, 0 }
@@ -125,7 +126,21 @@ func (s *feedbackSpy) OnAck(f contract.Feedback) {
 	s.acks = append(s.acks, f)
 	s.mu.Unlock()
 }
-func (s *feedbackSpy) OnLoss(contract.Feedback)           {}
+func (s *feedbackSpy) OnLoss(f contract.Feedback) {
+	s.mu.Lock()
+	s.losses = append(s.losses, f)
+	s.mu.Unlock()
+}
+func (s *feedbackSpy) hasLoss(match func(contract.Feedback) bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, f := range s.losses {
+		if match(f) {
+			return true
+		}
+	}
+	return false
+}
 func (s *feedbackSpy) WindowBytes() int                   { return 1 << 20 }
 func (s *feedbackSpy) RateBytesPerSecond() (uint64, bool) { return 1 << 20, true }
 func (s *feedbackSpy) hasAck(match func(contract.Feedback) bool) bool {

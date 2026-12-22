@@ -47,8 +47,10 @@ type Security struct {
 	// By default it is disabled so congestion control and pacing are owned by
 	// the inner UDPX session only.
 	OuterCC bool `json:"outer_cc,omitempty"`
-	// CC selects the inner congestion controller ("cubic", "bbr", or "brutal").
-	CC string `json:"cc,omitempty"`
+	// CC selects the inner congestion controller ("cubic", "bbr", "bbr_quiche",
+	// or "brutal"). "bbr_quiche" selects the QUICHE-derived Go BBR from
+	// sing-quic/congestion_meta2, not the official C++ QUICHE library.
+	CC string `json:"cc,omitempty" enum:"cubic,bbr,bbr_quiche,brutal"`
 	// Transport selects the outer carrier: "" / "quic" (default) or "faketcp".
 	Transport string `json:"transport,omitempty"`
 	// PathStrategy selects multipath scheduling: "round_robin" (default) or
@@ -68,6 +70,11 @@ type Security struct {
 }
 
 func validateSecurity(o Security) error {
+	switch o.CC {
+	case "", "cubic", "bbr", "bbr_quiche", "brutal":
+	default:
+		return E.New("udpx: invalid cc ", o.CC, ` (expected "cubic", "bbr", "bbr_quiche", or "brutal")`)
+	}
 	switch o.PathStrategy {
 	case "", "round_robin", "adaptive":
 	default:

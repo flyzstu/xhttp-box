@@ -6096,6 +6096,21 @@
             "fec": {
               "type": "boolean"
             },
+            "outer_cc": {
+              "type": "boolean"
+            },
+            "cc": {
+              "type": "string",
+              "enum": [
+                "cubic",
+                "bbr",
+                "bbr_quiche",
+                "brutal"
+              ]
+            },
+            "transport": {
+              "type": "string"
+            },
             "path_strategy": {
               "type": "string"
             },
@@ -6104,15 +6119,6 @@
             },
             "path_explore": {
               "type": "boolean"
-            },
-            "outer_cc": {
-              "type": "boolean"
-            },
-            "cc": {
-              "type": "string"
-            },
-            "transport": {
-              "type": "string"
             },
             "psk": {
               "type": "string"
@@ -10068,6 +10074,21 @@
             "fec": {
               "type": "boolean"
             },
+            "outer_cc": {
+              "type": "boolean"
+            },
+            "cc": {
+              "type": "string",
+              "enum": [
+                "cubic",
+                "bbr",
+                "bbr_quiche",
+                "brutal"
+              ]
+            },
+            "transport": {
+              "type": "string"
+            },
             "path_strategy": {
               "type": "string"
             },
@@ -10076,15 +10097,6 @@
             },
             "path_explore": {
               "type": "boolean"
-            },
-            "outer_cc": {
-              "type": "boolean"
-            },
-            "cc": {
-              "type": "string"
-            },
-            "transport": {
-              "type": "string"
             },
             "psk": {
               "type": "string"

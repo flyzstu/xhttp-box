@@ -60,7 +60,7 @@
 | `server` / `server_port` | string / uint16 | 必填 | 服务端 IPv4 与端口 |
 | `server_name` | string | 必填 | TLS SNI（建议使用真实域名） |
 | `transport` | string | `"quic"` | `"quic"` 或 `"faketcp"` |
-| `cc` | string | `"cubic"` | `"cubic"` / `"bbr"` / `"brutal"` |
+| `cc` | string | `"cubic"` | `"cubic"` / `"bbr"` / `"bbr_quiche"` / `"brutal"` |
 | `fec` | bool | `false` | 开启前向纠错（固定模式为 8+1） |
 | `path_strategy` | string | `"round_robin"` | 多路径调度策略：`"round_robin"`（默认）或实验性 `"adaptive"` |
 | `fec_policy` | string | `"fixed"` | 前向纠错策略：`"fixed"`（默认）或实验性 `"auto"`；`"auto"` 必须同时设置 `"fec": true` |
@@ -81,6 +81,13 @@
 - **OS 协议栈仿真**：FakeTCP 内置 Windows / macOS / Linux 协议栈指纹（TTL、RFC 7323 Window Scale、动态接收窗口），提升抗主动探测与有状态防火墙兼容性。
 
 ---
+
+## 可选 QUICHE 衍生 BBR（`cc: "bbr_quiche"`）
+
+- 需显式配置 `cc: "bbr_quiche"`，默认值仍为 `cubic`，原 `bbr` 行为与默认配置不变。
+- 实现复用 `go.mod` 中 `github.com/sagernet/sing-quic/congestion_meta2` 的 Go BBR（源自 Google QUICHE 的移植），**不是**官方 C++ QUICHE 库；不改变 UDPX 线协议、外层 QUIC 旁路（默认仍由内层掌握拥塞控制，除非显式 `outer_cc: true`）。
+- 每个路径（含多条带 `stripes` 与迁移后的新路径）拥有独立实例与路径内字节在途统计；ACK/丢失/重复与迟到反馈只结算一次，控制帧占用窗口与 pacing 但不进入带宽采样，空闲后通知应用受限以支持快速恢复。
+- 配置校验仅接受 `"cubic"` / `"bbr"` / `"bbr_quiche"` / `"brutal"`（空值等价默认）；schema 中该字段已限定枚举。自适应调度、FEC 自动策略与 `path_explore` 仍按既定条件工作；`bbr_quiche` 只替换每路径拥塞控制实现。
 
 ## 多路径与自适应实验（默认关闭）
 

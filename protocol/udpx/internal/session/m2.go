@@ -53,16 +53,20 @@ func newRoute(id uint16) *route {
 }
 
 func newRouteWithCC(id uint16, ccName string) *route {
-	var cc contract.CongestionControl
-	switch ccName {
+	return &route{id: id, cc: newCongestionControl(ccName), srtt: initialSRTT, variance: initialRTTVar}
+}
+
+func newCongestionControl(name string) contract.CongestionControl {
+	switch name {
 	case "bbr":
-		cc = newBBR()
+		return newBBR()
+	case "bbr_quiche":
+		return newBBRQuiche()
 	case "brutal":
-		cc = newBrutal()
+		return newBrutal()
 	default:
-		cc = newCubic()
+		return newCubic()
 	}
-	return &route{id: id, cc: cc, srtt: initialSRTT, variance: initialRTTVar}
 }
 
 type experiment struct {
@@ -203,24 +207,18 @@ func (s *session) SetZeroRTTOpen(enabled bool) error {
 	})
 }
 
-// SetCC selects the per-path congestion controller ("cubic", "bbr", or "brutal").
+// SetCC selects the per-path congestion controller ("cubic", "bbr",
+// "bbr_quiche", or "brutal").
 func (s *session) SetCC(name string) error {
 	return s.configure(func() error {
 		switch name {
-		case "", "cubic", "bbr", "brutal":
+		case "", "cubic", "bbr", "bbr_quiche", "brutal":
 		default:
 			return wire.ErrMalformed
 		}
 		s.m2.ccName = name
 		for _, p := range s.m2.routes {
-			switch name {
-			case "bbr":
-				p.cc = newBBR()
-			case "brutal":
-				p.cc = newBrutal()
-			default:
-				p.cc = newCubic()
-			}
+			p.cc = newCongestionControl(name)
 		}
 		if s.m2.current != nil {
 			s.cc = s.m2.current.cc
@@ -376,7 +374,7 @@ func (s *session) move(e PathEvent) error {
 	}
 	m.generation = e.Generation
 	m.used[e.ID/64] |= mask
-	m.current = newRoute(e.ID)
+	m.current = newRouteWithCC(e.ID, m.ccName)
 	m.current.generation = e.Generation
 	m.routes[e.ID] = m.current
 	if s.quality != nil {

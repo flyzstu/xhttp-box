@@ -19,6 +19,10 @@ func TestValidateSecurityAdaptiveConfig(t *testing.T) {
 		{PathStrategy: "adaptive", PathExplore: true},
 		{FEC: true, FECPolicy: "fixed"},
 		{FEC: true, FECPolicy: "auto"},
+		{CC: "cubic"},
+		{CC: "bbr"},
+		{CC: "bbr_quiche"},
+		{CC: "brutal"},
 	}
 	for _, o := range valid {
 		require.NoError(t, validateSecurity(o))
@@ -29,6 +33,9 @@ func TestValidateSecurityAdaptiveConfig(t *testing.T) {
 		{FECPolicy: "auto"},
 		{PathExplore: true},
 		{PathStrategy: "round_robin", PathExplore: true},
+		{CC: "quiche"},
+		{CC: "BBR_QUICHE"},
+		{CC: "bbr "},
 	}
 	for _, o := range invalid {
 		require.Error(t, validateSecurity(o))
@@ -42,6 +49,11 @@ func TestAdaptiveConfigJSONCompatibility(t *testing.T) {
 	require.Empty(t, legacy.PathStrategy)
 	require.Empty(t, legacy.FECPolicy)
 	require.False(t, legacy.PathExplore)
+
+	var quiche Security
+	require.NoError(t, json.Unmarshal([]byte(`{"cc":"bbr_quiche"}`), &quiche))
+	require.NoError(t, validateSecurity(quiche))
+	require.Equal(t, "bbr_quiche", quiche.CC)
 
 	var cfg Security
 	require.NoError(t, json.Unmarshal([]byte(`{"fec":true,"path_strategy":"adaptive","fec_policy":"auto","path_explore":true}`), &cfg))
@@ -65,6 +77,14 @@ func TestConfigureSessionDefaultsAndAdaptive(t *testing.T) {
 	_ = tr.Close()
 	_ = b.Close()
 
+	for _, cc := range []string{"cubic", "bbr", "bbr_quiche", "brutal"} {
+		a, b = L.NewMockPair(clock, 0)
+		tr, err = newSession(a, true, true, cc)
+		require.NoError(t, err, cc)
+		require.NoError(t, tr.SetActivePaths(4), cc)
+		_ = tr.Close()
+		_ = b.Close()
+	}
 	a, b = L.NewMockPair(clock, 0)
 	tr, err = newSession(a, true, true, "bbr")
 	require.NoError(t, err)

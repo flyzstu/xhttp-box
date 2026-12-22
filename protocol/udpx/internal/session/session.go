@@ -622,9 +622,10 @@ func (s *session) evictRecords() {
 			s.removeInflight(rec)
 			if rec.ccTracked {
 				rec.controller(s).OnLoss(contract.Feedback{
-					Packet: contract.Sent{Path: rec.path, PN: rec.pn, Size: rec.size, At: rec.at, InflightAfter: s.inflight},
-					Now:    s.clock.Now(),
-					SRTT:   rec.rtt(s),
+					Packet:  contract.Sent{Path: rec.path, PN: rec.pn, Size: rec.size, At: rec.at, InflightAfter: s.inflight, Control: rec.isControl()},
+					Now:     s.clock.Now(),
+					SRTT:    rec.rtt(s),
+					Control: rec.isControl(),
 				})
 			}
 			rec.settled = true
@@ -723,12 +724,17 @@ func (s *session) onSendResult(err error) {
 		Size:          rec.size,
 		At:            now,
 		InflightAfter: s.inflight,
+		Control:       rec.isControl(),
 	})
 	if ackAt, ok := s.earlyACKs[rec.pn]; ok {
 		// The ACK arrived before Send returned (pending early ACK).
 		delete(s.earlyACKs, rec.pn)
 		s.settleAck(rec, ackAt)
 	}
+}
+
+func (rec *sendRecord) isControl() bool {
+	return rec.op != nil && rec.op.kind != opStream && rec.op.kind != opDatagram
 }
 
 func (s *session) removeRecord(rec *sendRecord) {
@@ -1622,9 +1628,9 @@ func (s *session) settleAck(rec *sendRecord, now time.Time) {
 			}
 		}
 		if rec.ccTracked {
-			control := rec.op != nil && rec.op.kind != opStream && rec.op.kind != opDatagram
+			control := rec.isControl()
 			rec.controller(s).OnAck(contract.Feedback{
-				Packet:  contract.Sent{Path: rec.path, PN: rec.pn, Size: rec.size, At: rec.at, InflightAfter: s.inflight},
+				Packet:  contract.Sent{Path: rec.path, PN: rec.pn, Size: rec.size, At: rec.at, InflightAfter: s.inflight, Control: control},
 				Now:     now,
 				RTT:     rtt,
 				SRTT:    rec.rtt(s),
@@ -1817,9 +1823,10 @@ func (s *session) settleLoss(rec *sendRecord, now time.Time) {
 	s.adaptiveLoss(rec, now)
 	if rec.ccTracked {
 		rec.controller(s).OnLoss(contract.Feedback{
-			Packet: contract.Sent{Path: rec.path, PN: rec.pn, Size: rec.size, At: rec.at, InflightAfter: s.inflight},
-			Now:    now,
-			SRTT:   rec.rtt(s),
+			Packet:  contract.Sent{Path: rec.path, PN: rec.pn, Size: rec.size, At: rec.at, InflightAfter: s.inflight, Control: rec.isControl()},
+			Now:     now,
+			SRTT:    rec.rtt(s),
+			Control: rec.isControl(),
 		})
 	}
 	_ = wasInflight

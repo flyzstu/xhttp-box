@@ -1,6 +1,6 @@
 # UDPX 入站 (`udpx`)
 
-`udpx` 是 `xhttp-box` 自研的高性能多路复用传输协议（需编译标签 `with_udpx`），支持 **QUIC（默认，跨平台）** 与 **FakeTCP（Linux `AF_PACKET`，绕开 UDP QoS）** 两种底层载体，内置 ARQ 可靠重传、可选 FEC 前向纠错、CUBIC / BBR / Brutal 拥塞控制与 1 MiB 流控窗口。
+`udpx` 是 `xhttp-box` 自研的高性能多路复用传输协议（需编译标签 `with_udpx`），支持 **QUIC（默认，跨平台）** 与 **FakeTCP（Linux `AF_PACKET`，绕开 UDP QoS）** 两种底层载体，内置 ARQ 可靠重传、可选 FEC 前向纠错、CUBIC / BBR / BBR-QUICHE（可选）/ Brutal 拥塞控制与 1 MiB 流控窗口。
 
 ---
 
@@ -52,7 +52,7 @@
 | :--- | :--- | :--- | :--- |
 | `listen` / `listen_port` | string / uint16 | 必填 | 监听地址与端口 |
 | `transport` | string | `"quic"` | 底层载体：`"quic"`（mTLS 1.3 QUIC）或 `"faketcp"`（Linux `AF_PACKET` FakeTCP） |
-| `cc` | string | `"cubic"` | 内层拥塞控制：`"cubic"` / `"bbr"` / `"brutal"`（2 MiB 固定窗口、丢包不降窗） |
+| `cc` | string | `"cubic"` | 内层拥塞控制：`"cubic"` / `"bbr"` / `"bbr_quiche"` / `"brutal"`（2 MiB 固定窗口、丢包不降窗）；`bbr_quiche` 为可选 QUICHE 衍生 Go BBR，见下文 |
 | `fec` | bool | `false` | 是否启用前向纠错（弱网/高并发小包建议开启；固定模式为 8+1） |
 | `path_strategy` | string | `"round_robin"` | 多路径调度策略：`"round_robin"`（默认）或实验性 `"adaptive"` |
 | `fec_policy` | string | `"fixed"` | 前向纠错策略：`"fixed"`（默认）或实验性 `"auto"`；`"auto"` 必须同时设置 `"fec": true` |
@@ -65,6 +65,13 @@
 | `certificate_path` / `key_path` / `ca_path` | string | QUIC 必填 | QUIC 模式双向 mTLS 1.3 证书、私钥与 CA 路径 |
 
 ---
+
+## 可选 QUICHE 衍生 BBR（`cc: "bbr_quiche"`）
+
+- 需显式配置 `cc: "bbr_quiche"`，默认值仍为 `cubic`，原 `bbr` 行为与默认配置不变。
+- 实现复用 `go.mod` 中 `github.com/sagernet/sing-quic/congestion_meta2` 的 Go BBR（源自 Google QUICHE 的移植），**不是**官方 C++ QUICHE 库；不改变 UDPX 线协议、外层 QUIC 旁路（默认仍由内层掌握拥塞控制，除非显式 `outer_cc: true`）。
+- 每个路径拥有独立实例与路径内字节在途统计；ACK/丢失/重复与迟到反馈只结算一次，控制帧占用窗口与 pacing 但不进入带宽采样，空闲后通知应用受限以支持快速恢复。
+- 自适应调度、FEC 自动策略与 `path_explore` 仍按既定条件工作；`bbr_quiche` 只替换每路径拥塞控制实现。
 
 ## 多路径与自适应实验（默认关闭）
 

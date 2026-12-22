@@ -50,6 +50,8 @@ type Sent struct {
 	Size          int
 	At            time.Time
 	InflightAfter int
+	// Control marks a transport-control frame as described on Feedback.Control.
+	Control bool
 }
 
 // Feedback reports an ACK or loss settlement for one inflight record.

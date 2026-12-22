@@ -1,0 +1,274 @@
+//go:build with_udpx
+
+package session
+
+import (
+	"context"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/sagernet/sing-box/protocol/udpx/internal/contract"
+	"github.com/sagernet/sing-box/protocol/udpx/internal/link"
+	"github.com/sagernet/sing-box/protocol/udpx/internal/wire"
+
+	"github.com/stretchr/testify/require"
+)
+
+func quicheAllow(t *testing.T, c *bbrQuiche, now *time.Time, size int) {
+	t.Helper()
+	for range 2000 {
+		ok, wait := c.Allow(*now, size, 0)
+		if ok {
+			return
+		}
+		require.Positive(t, wait, "pacing refusal must provide a wake-up delay")
+		*now = now.Add(wait)
+	}
+	t.Fatal("bbr_quiche never allowed send")
+}
+
+func TestBBRQuicheLocalPathAccounting(t *testing.T) {
+	c := newBBRQuiche()
+	now := testTime()
+	initialWindow := c.WindowBytes()
+	require.Equal(t, 32*datagramBudget, initialWindow, "initial window must be 32 datagrams")
+
+	var sent []contract.Sent
+	for i := 1; i <= 32; i++ {
+		quicheAllow(t, c, &now, 1200)
+		p := contract.Sent{Path: 3, PN: uint64(i), Size: 1200, At: now}
+		c.OnSent(p)
+		sent = append(sent, p)
+		now = now.Add(10 * time.Millisecond)
+	}
+	// The session-level inflight count passed here is unrelated to this path;
+	// the window must be enforced with path-local in-flight bytes.
+	ok, wait := c.Allow(now, 1200, 0)
+	require.False(t, ok, "path-local bytes must fill the window")
+	require.Zero(t, wait, "window refusal waits for feedback, not pacing")
+	ok, _ = c.Allow(now, 1200, 1_000_000)
+	require.False(t, ok)
+
+	c.OnAck(contract.Feedback{Packet: sent[0], Now: now, RTT: 100 * time.Millisecond})
+	firstWindow := c.WindowBytes()
+	require.Greater(t, firstWindow, initialWindow, "acknowledgment must grow the window")
+	quicheAllow(t, c, &now, 1200)
+}
+
+func TestBBRQuicheControlFramesPacedButNotSampled(t *testing.T) {
+	c := newBBRQuiche()
+	now := testTime()
+	var pn uint64
+	send := func(size int, control bool) contract.Sent {
+		pn++
+		quicheAllow(t, c, &now, size)
+		p := contract.Sent{Path: 0, PN: pn, Size: size, At: now, Control: control}
+		c.OnSent(p)
+		return p
+	}
+	// Establish a data bandwidth sample.
+	for range 20 {
+		p := send(1200, false)
+		now = now.Add(20 * time.Millisecond)
+		c.OnAck(contract.Feedback{Packet: p, Now: now, RTT: 40 * time.Millisecond, SRTT: 40 * time.Millisecond})
+	}
+	rateBefore, ok := c.RateBytesPerSecond()
+	require.True(t, ok)
+	require.Positive(t, rateBefore)
+	windowBefore := c.WindowBytes()
+
+	for range 20 {
+		p := send(32, true)
+		now = now.Add(50 * time.Millisecond)
+		c.OnAck(contract.Feedback{Packet: p, Now: now, RTT: 40 * time.Millisecond, SRTT: 40 * time.Millisecond, Control: true})
+	}
+	rateAfter, ok := c.RateBytesPerSecond()
+	require.True(t, ok)
+	require.Equal(t, rateBefore, rateAfter, "control ACKs must not become bandwidth samples")
+	require.Equal(t, windowBefore, c.WindowBytes(), "control ACKs must not grow or shrink the window")
+	require.Zero(t, c.inflight)
+	require.Empty(t, c.packets)
+
+	// Control losses release space without cutting the data window.
+	windowBefore = c.WindowBytes()
+	controlLost := send(32, true)
+	c.OnLoss(contract.Feedback{Packet: controlLost, Now: now.Add(time.Second), Control: true})
+	require.Equal(t, windowBefore, c.WindowBytes(), "control loss must not cut the data window")
+	require.Zero(t, c.inflight)
+}
+
+func TestBBRQuicheDuplicateAndLateFeedback(t *testing.T) {
+	c := newBBRQuiche()
+	now := testTime()
+	p1 := contract.Sent{Path: 1, PN: 1, Size: 1200, At: now}
+	c.OnSent(p1)
+	require.Equal(t, 1200, c.inflight)
+	ack := contract.Feedback{Packet: p1, Now: now.Add(100 * time.Millisecond), RTT: 100 * time.Millisecond}
+	c.OnAck(ack)
+	rate, _ := c.RateBytesPerSecond()
+	window := c.WindowBytes()
+	require.Zero(t, c.inflight)
+	// Duplicate ACK and unknown feedback are ignored.
+	c.OnAck(ack)
+	c.OnAck(contract.Feedback{Packet: contract.Sent{PN: 99, Size: 1200}, Now: now.Add(200 * time.Millisecond)})
+	require.Equal(t, window, c.WindowBytes())
+	rateAfter, _ := c.RateBytesPerSecond()
+	require.Equal(t, rate, rateAfter)
+
+	// Loss followed by a late ACK settles the packet once.
+	p2 := contract.Sent{Path: 1, PN: 2, Size: 1200, At: now.Add(300 * time.Millisecond)}
+	c.OnSent(p2)
+	require.Equal(t, 1200, c.inflight)
+	c.OnLoss(contract.Feedback{Packet: p2, Now: now.Add(400 * time.Millisecond), SRTT: 100 * time.Millisecond})
+	require.Zero(t, c.inflight)
+	lostWindow := c.WindowBytes()
+	c.OnAck(contract.Feedback{Packet: p2, Now: now.Add(500 * time.Millisecond), RTT: 200 * time.Millisecond})
+	require.Zero(t, c.inflight)
+	require.Equal(t, lostWindow, c.WindowBytes(), "late ACK must not be processed twice")
+	// Duplicate loss is ignored.
+	c.OnLoss(contract.Feedback{Packet: p2, Now: now.Add(600 * time.Millisecond)})
+	require.Equal(t, lostWindow, c.WindowBytes())
+}
+
+func TestBBRQuicheLossRecoveryAndIdle(t *testing.T) {
+	c := newBBRQuiche()
+	now := testTime()
+	var pn uint64
+	for range 20 {
+		pn++
+		p := contract.Sent{PN: pn, Size: 1200, At: now}
+		c.OnSent(p)
+		now = now.Add(10 * time.Millisecond)
+		c.OnAck(contract.Feedback{Packet: p, Now: now, RTT: 50 * time.Millisecond})
+	}
+	window := c.WindowBytes()
+	lost := contract.Sent{PN: 21, Size: 1200, At: now}
+	c.OnSent(lost)
+	now = now.Add(20 * time.Millisecond)
+	c.OnLoss(contract.Feedback{Packet: lost, Now: now, SRTT: 50 * time.Millisecond})
+	require.LessOrEqual(t, c.WindowBytes(), window, "loss must not grow the window")
+
+	// Idle recovery: marks app-limited and resumes quickly without a stall.
+	now = now.Add(2 * time.Second)
+	quicheAllow(t, c, &now, 1200)
+	idleSend := contract.Sent{PN: 22, Size: 1200, At: now}
+	c.OnSent(idleSend)
+	require.Equal(t, 1200, c.inflight)
+	now = now.Add(100 * time.Millisecond)
+	c.OnAck(contract.Feedback{Packet: idleSend, Now: now, RTT: 100 * time.Millisecond})
+	require.Zero(t, c.inflight)
+	require.Positive(t, c.WindowBytes())
+	rate, ok := c.RateBytesPerSecond()
+	require.True(t, ok)
+	require.Positive(t, rate)
+}
+
+func TestBBRQuichePerPathInstancesAndTransfer(t *testing.T) {
+	e := m2Pair(t)
+	for _, peer := range []*session{e.client, e.server} {
+		require.NoError(t, peer.SetCC("bbr_quiche"))
+		require.NoError(t, peer.SetActivePaths(4))
+		seen := map[*bbrQuiche]bool{}
+		for i, p := range peer.m2.active {
+			q, ok := p.cc.(*bbrQuiche)
+			require.True(t, ok, "path %d must use bbr_quiche", i)
+			require.False(t, seen[q], "each path needs its own bbr_quiche instance")
+			seen[q] = true
+		}
+	}
+	c, s := e.openPair(t)
+	pair := pattern(1137 * 40)
+	_, err := c.Write(pair)
+	require.NoError(t, err)
+	require.Equal(t, pair, e.readN(t, s, len(pair)))
+
+}
+
+func TestBBRQuicheMigrationKeepsCC(t *testing.T) {
+	e := m2Pair(t)
+	for _, peer := range []*session{e.client, e.server} {
+		require.NoError(t, peer.SetCC("bbr_quiche"))
+	}
+	for _, peer := range []*session{e.server, e.client} {
+		event := PathEvent{ID: 1, Generation: 1, Confirmed: true, Validated: true}
+		e.pump(t, "migration", func() bool {
+			err := peer.ApplyPath(event)
+			if err == ErrBusy {
+				return false
+			}
+			require.NoError(t, err)
+			return true
+		}, time.Millisecond, 2000)
+		_, ok := peer.m2.current.cc.(*bbrQuiche)
+		require.True(t, ok, "new route after migration must keep bbr_quiche")
+		require.Equal(t, "bbr_quiche", peer.m2.ccName)
+	}
+}
+
+type dropControlOnceIO struct {
+	contract.PacketIO
+	mu      sync.Mutex
+	enabled bool
+	dropped bool
+}
+
+func (d *dropControlOnceIO) enable() {
+	d.mu.Lock()
+	d.enabled = true
+	d.mu.Unlock()
+}
+
+func (d *dropControlOnceIO) Send(ctx context.Context, pkt contract.Packet) error {
+	if len(pkt.Bytes) <= 64 && len(pkt.Bytes) > 1 && pkt.Bytes[1] != byte(wire.TypeACK) {
+		d.mu.Lock()
+		if d.enabled && !d.dropped {
+			d.dropped = true
+			d.mu.Unlock()
+			return nil
+		}
+		d.mu.Unlock()
+	}
+	return d.PacketIO.Send(ctx, pkt)
+}
+
+// Control-frame losses are reported as control feedback: they release
+// accounting and are ignored by bandwidth sampling on the receiving CC.
+func TestSessionMarksControlFrameLoss(t *testing.T) {
+	clock := link.NewManualClock(testTime())
+	a, b := link.NewMockPair(clock, 0)
+	drop := &dropControlOnceIO{PacketIO: b}
+	env := &testEnv{clock: clock, pair: a.Pair(), a: a, b: b}
+	env.client = start(true, a, clock, true)
+	env.server = start(false, drop, clock, true)
+	t.Cleanup(func() {
+		env.client.Close()
+		env.server.Close()
+	})
+	require.NoError(t, env.client.SetFEC(0, 0))
+	require.NoError(t, env.server.SetFEC(0, 0))
+	spy := &feedbackSpy{}
+	require.NoError(t, env.server.configure(func() error {
+		env.server.m2.routes[0].cc = spy
+		env.server.cc = spy
+		return nil
+	}))
+	cs, ss := env.openPair(t)
+	drop.enable()
+	upload := pattern(270 * 1024)
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := cs.Write(upload)
+		writeDone <- err
+	}()
+	got := env.readN(t, ss, len(upload))
+	require.NoError(t, env.waitErr(t, "upload write", writeDone))
+	require.Equal(t, upload, got)
+	env.pump(t, "MAX_DATA loss and retransmit", func() bool {
+		return spy.hasLoss(func(f contract.Feedback) bool {
+			return f.Control && f.Packet.Size <= 64
+		}) && spy.hasAck(func(f contract.Feedback) bool {
+			return f.Control && f.Packet.Size <= 66
+		})
+	}, 20*time.Millisecond, 400)
+}
