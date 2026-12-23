@@ -5,6 +5,7 @@ package kcpovertcp
 import (
 	"context"
 	"net"
+	"net/netip"
 	"os"
 	"time"
 
@@ -111,11 +112,12 @@ func (c *client) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if err != nil {
 		return E.Cause(err, Type, ": invalid server address")
 	}
-	env, err := rawlink.DiscoverNetEnv(ip, cfg.Interface, cfg.LocalIP, cfg.GatewayMAC)
+	serverIP := netip.AddrFrom4(ip)
+	env, err := rawlink.DiscoverNetEnv(serverIP, cfg.Interface, cfg.LocalIP, cfg.GatewayMAC)
 	if err != nil {
 		return E.Cause(err, Type, ": network discovery")
 	}
-	link, err := rawlink.OpenLive(env.InterfaceName, rawlink.FilterSpec{LocalIP: env.LocalIP, RemoteIP: ip, Port: port})
+	link, err := rawlink.OpenLive(env.InterfaceName, rawlink.FilterSpec{LocalIP: env.LocalIP, RemoteIP: serverIP, Port: port})
 	if err != nil {
 		return err
 	}
@@ -123,7 +125,7 @@ func (c *client) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	scope.Add(mux.Close)
 	ctx, cancel := context.WithCancel(context.Background())
 	pool, err := tunnel.NewClientPool(func(d context.Context) (*faketcp.ClientConn, error) {
-		return faketcp.DialClientOnMux(d, mux, faketcp.ClientConfig{Env: *env, ServerIP: ip, ServerPort: port, PSK: []byte(cfg.PSK), Cipher: cfg.Cipher, TLS: crypto.TLSOptions{Enabled: true, SNI: cfg.TLS.SNI, ALPN: cfg.TLS.ALPN, Fingerprint: cfg.TLS.Fingerprint}, VerifyChecksum: true, KeepaliveInterval: cfg.KeepaliveInterval, HandshakeTimeout: cfg.PendingTimeout, Hooks: c.stats.Hooks()})
+		return faketcp.DialClientOnMux(d, mux, faketcp.ClientConfig{Env: *env, ServerIP: serverIP, ServerPort: port, PSK: []byte(cfg.PSK), Cipher: cfg.Cipher, TLS: crypto.TLSOptions{Enabled: true, SNI: cfg.TLS.SNI, ALPN: cfg.TLS.ALPN, Fingerprint: cfg.TLS.Fingerprint}, VerifyChecksum: true, KeepaliveInterval: cfg.KeepaliveInterval, HandshakeTimeout: cfg.PendingTimeout, Hooks: c.stats.Hooks()})
 	}, cfg, func() { c.stats.Reconnects.Add(1) })
 	if err != nil {
 		cancel()
@@ -223,7 +225,7 @@ func (s *server) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if local == "" && ip != ([4]byte{}) {
 		local = net.IP(ip[:]).String()
 	}
-	env, err := rawlink.DiscoverNetEnv([4]byte{}, c.Interface, local, "")
+	env, err := rawlink.DiscoverNetEnv(netip.IPv4Unspecified(), c.Interface, local, "")
 	if err != nil {
 		return E.Cause(err, Type, ": network discovery for ", c.ListenAddr)
 	}

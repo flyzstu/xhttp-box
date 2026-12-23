@@ -5,7 +5,9 @@ package udpx
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,14 +30,149 @@ const (
 	fakeTCPTimeout           = 10 * time.Second
 	fakeTCPDialAttemptWindow = 3500 * time.Millisecond
 	fakeTCPDialMaxAttempts   = 2
-	fakeTCPSessIdle  = 120 * time.Second
-	fakeTCPInboxSize = 256
+	fakeTCPSessIdle          = 120 * time.Second
+	fakeTCPInboxSize         = 256
+	fakeTCPDNSResolveTimeout = 10 * time.Second
+)
+
+var (
+	fakeTCPDNSRefreshInterval = 60 * time.Second
+	fakeTCPLookupNetIP        = func(ctx context.Context, host string) ([]netip.Addr, error) {
+		return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	}
 )
 
 type fakeTCPClientState struct {
+	mu       sync.RWMutex
 	mux      *faketcp.ClientMux
 	env      rawlink.NetEnv
-	serverIP [4]byte
+	serverIP netip.Addr
+	isDomain bool
+	closed   bool
+	openMux  func(serverIP netip.Addr) (*faketcp.ClientMux, rawlink.NetEnv, error)
+}
+
+func (s *fakeTCPClientState) snapshot() (*faketcp.ClientMux, rawlink.NetEnv, netip.Addr, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.mux == nil {
+		return nil, rawlink.NetEnv{}, netip.Addr{}, net.ErrClosed
+	}
+	return s.mux, s.env, s.serverIP, nil
+}
+
+func (s *fakeTCPClientState) currentIP() netip.Addr {
+	s.mu.RLock()
+	ip := s.serverIP
+	s.mu.RUnlock()
+	return ip
+}
+
+func (s *fakeTCPClientState) hotSwitch(newIP netip.Addr) (changed bool, oldMux *faketcp.ClientMux, err error) {
+	newIP = newIP.Unmap()
+	s.mu.RLock()
+	if s.closed || s.serverIP == newIP {
+		s.mu.RUnlock()
+		return false, nil, nil
+	}
+	openFn := s.openMux
+	s.mu.RUnlock()
+
+	newMux, newEnv, err := openFn(newIP)
+	if err != nil {
+		return false, nil, err
+	}
+
+	s.mu.Lock()
+	if s.closed || s.serverIP == newIP {
+		s.mu.Unlock()
+		_ = newMux.Close()
+		return false, nil, nil
+	}
+	oldMux = s.mux
+	s.mux = newMux
+	s.env = newEnv
+	s.serverIP = newIP
+	s.mu.Unlock()
+	return true, oldMux, nil
+}
+
+func (s *fakeTCPClientState) close() error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
+	mux := s.mux
+	s.mux = nil
+	s.mu.Unlock()
+	if mux != nil {
+		return mux.Close()
+	}
+	return nil
+}
+
+// resolveFakeTCPServerIP resolves host to a single normalized IP address.
+// If localIP is set, the resolved address matches its IP family.
+// If preferIP is valid and still present in the DNS answer, it is kept to avoid
+// flapping across round-robin records; otherwise IPv4 is preferred over IPv6.
+func resolveFakeTCPServerIP(ctx context.Context, host, localIP string, preferIP netip.Addr) (netip.Addr, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if preferIP.IsValid() {
+		preferIP = preferIP.Unmap()
+	}
+	addrs, err := fakeTCPLookupNetIP(ctx, host)
+	if err != nil {
+		return netip.Addr{}, fmt.Errorf("udpx: resolve server host %q: %w", host, err)
+	}
+	var wantV6 *bool
+	if localIP != "" {
+		if lip, parseErr := netip.ParseAddr(localIP); parseErr == nil && lip.Zone() == "" {
+			v6 := lip.Unmap().Is6()
+			wantV6 = &v6
+		}
+	}
+	var firstV4, firstV6 netip.Addr
+	for _, a := range addrs {
+		if !a.IsValid() || a.Zone() != "" {
+			continue
+		}
+		a = a.Unmap()
+		if wantV6 != nil && a.Is6() != *wantV6 {
+			continue
+		}
+		if preferIP.IsValid() && a == preferIP {
+			return preferIP, nil
+		}
+		if a.Is4() && !firstV4.IsValid() {
+			firstV4 = a
+		} else if a.Is6() && !firstV6.IsValid() {
+			firstV6 = a
+		}
+	}
+	if wantV6 != nil {
+		if *wantV6 && firstV6.IsValid() {
+			return firstV6, nil
+		}
+		if !*wantV6 && firstV4.IsValid() {
+			return firstV4, nil
+		}
+		fam := "IPv4"
+		if *wantV6 {
+			fam = "IPv6"
+		}
+		return netip.Addr{}, fmt.Errorf("udpx: resolved server host %q has no %s address matching local_ip %s", host, fam, localIP)
+	}
+	if firstV4.IsValid() {
+		return firstV4, nil
+	}
+	if firstV6.IsValid() {
+		return firstV6, nil
+	}
+	return netip.Addr{}, fmt.Errorf("udpx: no IP address found for server host %q", host)
 }
 
 type fakeTCPClientLink struct {
@@ -168,14 +305,25 @@ func (s *server) startFakeTCP(scope *adapter.Scope) error {
 	if local == "" && s.listenIP != "" && s.listenIP != "0.0.0.0" && s.listenIP != "::" {
 		local = s.listenIP
 	}
-	env, err := rawlink.DiscoverNetEnv([4]byte{}, s.iface, local, s.gatewayMAC)
+	dualStack := false
+	targetIP := netip.IPv4Unspecified()
+	if local == "" && (s.listenIP == "" || s.listenIP == "::") {
+		dualStack = true
+		targetIP = netip.IPv6Unspecified()
+	} else if local != "" {
+		if ip, perr := netip.ParseAddr(local); perr == nil && ip.Unmap().Is6() {
+			targetIP = netip.IPv6Unspecified()
+		}
+	}
+	env, err := rawlink.DiscoverNetEnv(targetIP, s.iface, local, s.gatewayMAC)
 	if err != nil {
 		return err
 	}
 	link, err := rawlink.OpenLive(env.InterfaceName, rawlink.FilterSpec{
-		IsServer: true,
-		LocalIP:  env.LocalIP,
-		Port:     port,
+		IsServer:  true,
+		DualStack: dualStack,
+		LocalIP:   env.LocalIP,
+		Port:      port,
 	})
 	if err != nil {
 		return err
@@ -188,6 +336,7 @@ func (s *server) startFakeTCP(scope *adapter.Scope) error {
 	sc, err := faketcp.ListenServer(link, faketcp.ServerConfig{
 		Env:            *env,
 		ListenPort:     port,
+		DualStack:      dualStack,
 		PSK:            []byte(s.psk),
 		Cipher:         cipher,
 		TLS:            crypto.TLSOptions{Enabled: true, ServerNames: s.serverNames},
@@ -263,46 +412,117 @@ func (s *server) serveFakeTCP(sc *faketcp.ServerConn) {
 	}
 }
 
-func (c *client) startFakeTCP(scope *adapter.Scope) error {
-	ip4 := c.addr.Addr.As4()
-	env, err := rawlink.DiscoverNetEnv(ip4, c.iface, c.localIP, c.gatewayMAC)
+func (c *client) openFakeTCPMux(serverIP netip.Addr) (*faketcp.ClientMux, rawlink.NetEnv, error) {
+	env, err := rawlink.DiscoverNetEnv(serverIP, c.iface, c.localIP, c.gatewayMAC)
 	if err != nil {
-		return err
+		return nil, rawlink.NetEnv{}, err
 	}
 	link, err := rawlink.OpenLive(env.InterfaceName, rawlink.FilterSpec{
 		IsServer: false,
 		LocalIP:  env.LocalIP,
-		RemoteIP: ip4,
+		RemoteIP: serverIP,
 		Port:     c.addr.Port,
 	})
 	if err != nil {
+		return nil, rawlink.NetEnv{}, err
+	}
+	return faketcp.NewClientMux(link, true), *env, nil
+}
+
+func (c *client) startFakeTCP(scope *adapter.Scope) error {
+	var serverIP netip.Addr
+	isDomain := c.addr.IsFqdn()
+	if isDomain {
+		rctx, cancel := context.WithTimeout(c.ctx, fakeTCPDNSResolveTimeout)
+		ip, err := resolveFakeTCPServerIP(rctx, c.addr.Fqdn, c.localIP, netip.Addr{})
+		cancel()
+		if err != nil {
+			return err
+		}
+		serverIP = ip
+		if c.logger != nil {
+			c.logger.Info("udpx faketcp resolved ", c.addr.Fqdn, " -> ", serverIP.String())
+		}
+	} else {
+		serverIP = c.addr.Addr.Unmap()
+	}
+	mux, env, err := c.openFakeTCPMux(serverIP)
+	if err != nil {
 		return err
 	}
-	mux := faketcp.NewClientMux(link, true)
-	scope.Add(mux.Close)
-	c.fakeState = &fakeTCPClientState{
+	state := &fakeTCPClientState{
 		mux:      mux,
-		env:      *env,
-		serverIP: ip4,
+		env:      env,
+		serverIP: serverIP,
+		isDomain: isDomain,
+		openMux:  c.openFakeTCPMux,
+	}
+	scope.Add(state.close)
+	c.fakeState = state
+	if isDomain {
+		go c.fakeTCPDNSRefreshLoop()
 	}
 	return nil
+}
+
+func (c *client) fakeTCPDNSRefreshLoop() {
+	interval := fakeTCPDNSRefreshInterval
+	if interval <= 0 {
+		return
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-ticker.C:
+			c.refreshFakeTCPDNSOnce()
+		}
+	}
+}
+
+func (c *client) refreshFakeTCPDNSOnce() {
+	state := c.fakeState
+	if state == nil || !state.isDomain {
+		return
+	}
+	curIP := state.currentIP()
+	rctx, cancel := context.WithTimeout(c.ctx, fakeTCPDNSResolveTimeout)
+	newIP, err := resolveFakeTCPServerIP(rctx, c.addr.Fqdn, c.localIP, curIP)
+	cancel()
+	if err != nil {
+		if c.logger != nil {
+			c.logger.Warn("udpx faketcp DNS refresh for ", c.addr.Fqdn, " failed: ", err)
+		}
+		return
+	}
+	if newIP == curIP {
+		return
+	}
+	changed, oldMux, err := state.hotSwitch(newIP)
+	if err != nil {
+		if c.logger != nil {
+			c.logger.Warn("udpx faketcp DNS hot-switch ", curIP, " -> ", newIP, " failed: ", err)
+		}
+		return
+	}
+	if !changed {
+		return
+	}
+	if c.logger != nil {
+		c.logger.Info("udpx faketcp DNS hot-switched ", c.addr.Fqdn, ": ", curIP, " -> ", newIP)
+	}
+	c.closePool()
+	if oldMux != nil {
+		_ = oldMux.Close()
+	}
 }
 
 func (c *client) dialFakeTCPConn(ctx context.Context) (*faketcp.ClientConn, error) {
 	cipher := c.cipher
 	if cipher == "" {
 		cipher = "chacha20-poly1305"
-	}
-	cfg := faketcp.ClientConfig{
-		Env:               c.fakeState.env,
-		ServerIP:          c.fakeState.serverIP,
-		ServerPort:        c.addr.Port,
-		PSK:               []byte(c.psk),
-		Cipher:            cipher,
-		TLS:               crypto.TLSOptions{Enabled: true, SNI: c.serverName},
-		VerifyChecksum:    true,
-		KeepaliveInterval: fakeTCPKeepalive,
-		HandshakeTimeout:  fakeTCPDialAttemptWindow,
 	}
 	var lastErr error
 	for attempt := range fakeTCPDialMaxAttempts {
@@ -312,7 +532,22 @@ func (c *client) dialFakeTCPConn(ctx context.Context) (*faketcp.ClientConn, erro
 			}
 			return nil, ctx.Err()
 		}
-		fc, err := faketcp.DialClientOnMux(ctx, c.fakeState.mux, cfg)
+		mux, env, serverIP, err := c.fakeState.snapshot()
+		if err != nil {
+			return nil, err
+		}
+		cfg := faketcp.ClientConfig{
+			Env:               env,
+			ServerIP:          serverIP,
+			ServerPort:        c.addr.Port,
+			PSK:               []byte(c.psk),
+			Cipher:            cipher,
+			TLS:               crypto.TLSOptions{Enabled: true, SNI: c.serverName},
+			VerifyChecksum:    true,
+			KeepaliveInterval: fakeTCPKeepalive,
+			HandshakeTimeout:  fakeTCPDialAttemptWindow,
+		}
+		fc, err := faketcp.DialClientOnMux(ctx, mux, cfg)
 		if err == nil {
 			return fc, nil
 		}

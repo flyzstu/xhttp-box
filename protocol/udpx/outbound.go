@@ -160,6 +160,7 @@ type OutboundOptions struct {
 }
 type client struct {
 	outbound.Adapter
+	logger       log.ContextLogger
 	cfg          *tls.Config
 	dial         N.Dialer
 	addr         M.Socksaddr
@@ -274,7 +275,7 @@ func (ps *pooledSession) close() {
 }
 
 func RegisterOutbound(r *outbound.Registry) {
-	outbound.Register[OutboundOptions](r, Type, func(ctx context.Context, _ adapter.Router, _ log.ContextLogger, tag string, o OutboundOptions) (adapter.Outbound, error) {
+	outbound.Register[OutboundOptions](r, Type, func(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag string, o OutboundOptions) (adapter.Outbound, error) {
 		if err := validateTransport(o.Transport); err != nil {
 			return nil, err
 		}
@@ -292,7 +293,11 @@ func RegisterOutbound(r *outbound.Registry) {
 			return nil, errors.New("udpx: faketcp requires psk")
 		}
 		dst := o.ServerOptions.Build()
-		if !dst.IsIP() || dst.Port == 0 {
+		if o.Transport == "faketcp" {
+			if (!dst.IsIP() && !dst.IsFqdn()) || dst.Port == 0 {
+				return nil, net.InvalidAddrError("udpx: faketcp server IP/domain and port required")
+			}
+		} else if !dst.IsIP() || dst.Port == 0 {
 			return nil, net.InvalidAddrError("udpx: server IP and port required")
 		}
 		serverPorts, err := parseServerPorts(o.ServerPorts)
@@ -310,6 +315,7 @@ func RegisterOutbound(r *outbound.Registry) {
 		}
 		return &client{
 			Adapter:      outbound.NewAdapterWithDialerOptions(Type, tag, []string{N.NetworkTCP, N.NetworkUDP}, o.DialerOptions),
+			logger:       logger,
 			cfg:          cfg,
 			dial:         d,
 			addr:         dst,

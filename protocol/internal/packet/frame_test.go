@@ -5,10 +5,15 @@ package packet
 import (
 	"encoding/hex"
 	"net"
+	"net/netip"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
+
+func testV4(a, b, c, d byte) netip.Addr {
+	return netip.AddrFrom4([4]byte{a, b, c, d})
+}
 
 // A frame built for transmission must parse back byte-identical: the checksum
 // paths under test are exactly the ones the kernel bypass uses, so a mismatch
@@ -16,7 +21,7 @@ import (
 func TestBuildParseRoundTrip(t *testing.T) {
 	srcMAC, _ := net.ParseMAC("02:00:00:00:00:01")
 	dstMAC, _ := net.ParseMAC("02:00:00:00:00:02")
-	tpl := NewHeaderTemplate(srcMAC, dstMAC, [4]byte{10, 0, 0, 1}, [4]byte{10, 0, 0, 2}, 40000, 443)
+	tpl := NewHeaderTemplate(srcMAC, dstMAC, testV4(10, 0, 0, 1), testV4(10, 0, 0, 2), 40000, 443)
 	var buf [MaxFrameSize]byte
 
 	for _, size := range []int{0, 1, 100, MaxPlaintextLen} {
@@ -31,8 +36,8 @@ func TestBuildParseRoundTrip(t *testing.T) {
 
 		var parsed ParsedFrame
 		require.NoError(t, ParseFrame(buf[:n], true, &parsed), "size %d", size)
-		require.Equal(t, [4]byte{10, 0, 0, 1}, parsed.SrcIP)
-		require.Equal(t, [4]byte{10, 0, 0, 2}, parsed.DstIP)
+		require.Equal(t, testV4(10, 0, 0, 1), parsed.SrcIP)
+		require.Equal(t, testV4(10, 0, 0, 2), parsed.DstIP)
 		require.Equal(t, uint16(40000), parsed.SrcPort)
 		require.Equal(t, uint16(443), parsed.DstPort)
 		require.Equal(t, uint32(1000), parsed.Seq)
@@ -46,7 +51,7 @@ func TestBuildParseRoundTrip(t *testing.T) {
 func TestBuildControlFlags(t *testing.T) {
 	srcMAC, _ := net.ParseMAC("02:00:00:00:00:01")
 	dstMAC, _ := net.ParseMAC("02:00:00:00:00:02")
-	tpl := NewHeaderTemplate(srcMAC, dstMAC, [4]byte{10, 0, 0, 1}, [4]byte{10, 0, 0, 2}, 40000, 443)
+	tpl := NewHeaderTemplate(srcMAC, dstMAC, testV4(10, 0, 0, 1), testV4(10, 0, 0, 2), 40000, 443)
 	var buf [MaxFrameSize]byte
 	var parsed ParsedFrame
 
@@ -72,7 +77,7 @@ func TestBuildControlFlags(t *testing.T) {
 func TestChecksumVerificationToggle(t *testing.T) {
 	srcMAC, _ := net.ParseMAC("02:00:00:00:00:01")
 	dstMAC, _ := net.ParseMAC("02:00:00:00:00:02")
-	tpl := NewHeaderTemplate(srcMAC, dstMAC, [4]byte{10, 0, 0, 1}, [4]byte{10, 0, 0, 2}, 40000, 443)
+	tpl := NewHeaderTemplate(srcMAC, dstMAC, testV4(10, 0, 0, 1), testV4(10, 0, 0, 2), 40000, 443)
 	var buf [MaxFrameSize]byte
 	copy(buf[FixedHeaderLen:], "hello")
 	n, err := tpl.BuildDataFrame(buf[:], 5, 1, 2, 4)
@@ -98,7 +103,7 @@ func TestParseRejectsMalformed(t *testing.T) {
 
 	srcMAC, _ := net.ParseMAC("02:00:00:00:00:01")
 	dstMAC, _ := net.ParseMAC("02:00:00:00:00:02")
-	tpl := NewHeaderTemplate(srcMAC, dstMAC, [4]byte{10, 0, 0, 1}, [4]byte{10, 0, 0, 2}, 1, 2)
+	tpl := NewHeaderTemplate(srcMAC, dstMAC, testV4(10, 0, 0, 1), testV4(10, 0, 0, 2), 1, 2)
 	var buf [MaxFrameSize]byte
 	copy(buf[FixedHeaderLen:], "payload")
 	n, err := tpl.BuildDataFrame(buf[:], 7, 1, 2, 6)
@@ -106,7 +111,7 @@ func TestParseRejectsMalformed(t *testing.T) {
 	require.ErrorIs(t, ParseFrame(buf[:n-1], false, &parsed), ErrBadIPv4Header)
 
 	var nonIP [EthHeaderLen]byte
-	nonIP[12], nonIP[13] = 0x86, 0xDD
+	nonIP[12], nonIP[13] = 0x08, 0x06 // ARP
 	require.ErrorIs(t, ParseFrame(nonIP[:], false, &parsed), ErrNotIPv4)
 }
 
@@ -115,7 +120,7 @@ func TestParseRejectsMalformed(t *testing.T) {
 func TestParseVLAN(t *testing.T) {
 	srcMAC, _ := net.ParseMAC("02:00:00:00:00:01")
 	dstMAC, _ := net.ParseMAC("02:00:00:00:00:02")
-	tpl := NewHeaderTemplate(srcMAC, dstMAC, [4]byte{10, 0, 0, 1}, [4]byte{10, 0, 0, 2}, 40000, 443)
+	tpl := NewHeaderTemplate(srcMAC, dstMAC, testV4(10, 0, 0, 1), testV4(10, 0, 0, 2), 40000, 443)
 	var buf [MaxFrameSize]byte
 	copy(buf[FixedHeaderLen:], "vlan")
 	n, err := tpl.BuildDataFrame(buf[:], 4, 1, 2, 7)
@@ -141,7 +146,7 @@ func TestParseVLAN(t *testing.T) {
 func TestHeaderTemplateIsReadOnly(t *testing.T) {
 	srcMAC, _ := net.ParseMAC("02:00:00:00:00:01")
 	dstMAC, _ := net.ParseMAC("02:00:00:00:00:02")
-	tpl := NewHeaderTemplate(srcMAC, dstMAC, [4]byte{10, 0, 0, 1}, [4]byte{10, 0, 0, 2}, 1, 2)
+	tpl := NewHeaderTemplate(srcMAC, dstMAC, testV4(10, 0, 0, 1), testV4(10, 0, 0, 2), 1, 2)
 	before := tpl.hdr
 	var buf [MaxFrameSize]byte
 	tpl.BuildSYN(buf[:], 1, 1)
@@ -149,4 +154,57 @@ func TestHeaderTemplateIsReadOnly(t *testing.T) {
 	_, _ = tpl.BuildDataFrame(buf[:], 1, 1, 1, 3)
 	require.Equal(t, before, tpl.hdr)
 	require.Equal(t, hex.EncodeToString(before[:]), hex.EncodeToString(tpl.hdr[:]))
+}
+
+func TestBuildParseRoundTripIPv6(t *testing.T) {
+	srcMAC, _ := net.ParseMAC("02:00:00:00:00:01")
+	dstMAC, _ := net.ParseMAC("02:00:00:00:00:02")
+	srcIP := netip.MustParseAddr("2001:db8::1")
+	dstIP := netip.MustParseAddr("2001:db8::2")
+	tpl := NewHeaderTemplate(srcMAC, dstMAC, srcIP, dstIP, 40000, 443)
+	require.True(t, tpl.IsIPv6())
+	require.Equal(t, FixedHeaderLenV6, tpl.HeaderLen())
+	require.Equal(t, MaxTCPPayloadV6, tpl.MaxTCPPayload())
+
+	tpl.SetTTL(128)
+	require.Equal(t, uint8(128), tpl.TTL())
+
+	var buf [MaxFrameSize]byte
+	for _, size := range []int{0, 1, 100, MaxPlaintextLenV6, MaxTCPPayloadV6} {
+		payload := make([]byte, size)
+		for i := range payload {
+			payload[i] = byte(i * 7)
+		}
+		copy(buf[FixedHeaderLenV6:], payload)
+		n, err := tpl.BuildDataFrame(buf[:FixedHeaderLenV6+size], size, 1000, 2000, 0x1234)
+		require.NoError(t, err)
+		require.Equal(t, FixedHeaderLenV6+size, n)
+
+		var parsed ParsedFrame
+		require.NoError(t, ParseFrame(buf[:n], true, &parsed), "size %d", size)
+		require.Equal(t, srcIP, parsed.SrcIP)
+		require.Equal(t, dstIP, parsed.DstIP)
+		require.Equal(t, uint16(40000), parsed.SrcPort)
+		require.Equal(t, uint16(443), parsed.DstPort)
+		require.Equal(t, uint32(1000), parsed.Seq)
+		require.Equal(t, uint32(2000), parsed.Ack)
+		require.Equal(t, FlagPSH|FlagACK, parsed.Flags)
+		require.Equal(t, payload, parsed.Payload)
+	}
+
+	// Control SYN frame on IPv6
+	var parsed ParsedFrame
+	n := tpl.BuildSYN(buf[:], 42, 1)
+	require.Equal(t, SYNFrameLenV6, n)
+	require.NoError(t, ParseFrame(buf[:n], true, &parsed))
+	require.Equal(t, FlagSYN, parsed.Flags)
+	require.Equal(t, uint16(1440), ParseTCPOptions(parsed.Options).MSS)
+
+	// Corrupt TCP payload fails checksum verification
+	copy(buf[FixedHeaderLenV6:], "ipv6!")
+	n, err := tpl.BuildDataFrame(buf[:], 5, 1, 2, 3)
+	require.NoError(t, err)
+	buf[FixedHeaderLenV6] ^= 0xFF
+	require.ErrorIs(t, ParseFrame(buf[:n], true, &parsed), ErrBadTCPChecksum)
+	require.NoError(t, ParseFrame(buf[:n], false, &parsed))
 }

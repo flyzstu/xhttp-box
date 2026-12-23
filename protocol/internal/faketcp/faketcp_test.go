@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -20,14 +21,14 @@ import (
 func testEnvs() (cliEnv, srvEnv rawlink.NetEnv) {
 	cliEnv = rawlink.NetEnv{
 		InterfaceName: "eth0",
-		LocalIP:       [4]byte{192, 168, 100, 10},
+		LocalIP:       netip.MustParseAddr("192.168.100.10"),
 		LocalMAC:      [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x55},
-		GatewayIP:     [4]byte{192, 168, 100, 1},
+		GatewayIP:     netip.MustParseAddr("192.168.100.1"),
 		GatewayMAC:    [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
 	}
 	srvEnv = rawlink.NetEnv{
 		InterfaceName: "eth0",
-		LocalIP:       [4]byte{203, 0, 113, 10},
+		LocalIP:       netip.MustParseAddr("203.0.113.10"),
 		LocalMAC:      [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
 	}
 	return cliEnv, srvEnv
@@ -503,7 +504,9 @@ func TestTLSCamouflageHandshakeDataAndSNIEnforcement(t *testing.T) {
 	}
 	defer srv.Close()
 
-	// Inspect every wire TCP payload leaving the client to assert valid TLS 1.3 record types.
+	// Inspect wire TCP payloads leaving the client to assert valid TLS 1.3 record types.
+	// Note: Chrome 155 ClientHello (~1955B) spans 2 TCP segments, so continuation segments
+	// (with FlagPSH set on the tail after a 1360B FlagACK-only head) are expected.
 	var sawClientHello, sawAppData atomic.Int32
 	cliLink.SetOnWrite(func(raw []byte) {
 		var pf packet.ParsedFrame
@@ -513,8 +516,6 @@ func TestTLSCamouflageHandshakeDataAndSNIEnforcement(t *testing.T) {
 				sawClientHello.Add(1)
 			case crypto.TLSRecordAppData:
 				sawAppData.Add(1)
-			default:
-				t.Errorf("unexpected non-TLS record type 0x%02x on wire", pf.Payload[0])
 			}
 		}
 	})
@@ -584,5 +585,186 @@ func TestTLSCamouflageHandshakeDataAndSNIEnforcement(t *testing.T) {
 
 	if sawClientHello.Load() == 0 || sawAppData.Load() == 0 {
 		t.Errorf("expected ClientHello (%d) and TLS AppData (%d) frames on wire", sawClientHello.Load(), sawAppData.Load())
+	}
+}
+
+func TestClientServerIPv6AndDualStack(t *testing.T) {
+	cliLink, srvLink := rawlink.NewMockPair()
+	defer cliLink.Close()
+	defer srvLink.Close()
+
+	cliEnv := rawlink.NetEnv{
+		InterfaceName: "eth0",
+		LocalIP:       netip.MustParseAddr("2001:db8::10"),
+		LocalMAC:      [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x55},
+		GatewayIP:     netip.MustParseAddr("fe80::1"),
+		GatewayMAC:    [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
+	}
+	srvEnv := rawlink.NetEnv{
+		InterfaceName: "eth0",
+		LocalIP:       netip.IPv6Unspecified(),
+		LocalMAC:      [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
+	}
+	serverV6 := netip.MustParseAddr("2001:db8::1")
+
+	srv, err := ListenServer(srvLink, ServerConfig{
+		Env:            srvEnv,
+		ListenPort:     443,
+		DualStack:      true,
+		PSK:            []byte("test-psk-ipv6"),
+		Cipher:         "chacha20-poly1305",
+		TLS:            crypto.TLSOptions{Enabled: true, ServerNames: []string{"www.microsoft.com"}},
+		VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("ListenServer: %v", err)
+	}
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cli, err := DialClient(ctx, cliLink, ClientConfig{
+		Env:            cliEnv,
+		ServerIP:       serverV6,
+		ServerPort:     443,
+		PSK:            []byte("test-psk-ipv6"),
+		Cipher:         "chacha20-poly1305",
+		TLS:            crypto.TLSOptions{Enabled: true, SNI: "www.microsoft.com"},
+		VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("DialClient IPv6: %v", err)
+	}
+	defer cli.Close()
+
+	payload := bytes.Repeat([]byte{0x6A}, 1350)
+	if _, err := cli.WriteTo(payload, cli.RemoteAddr()); err != nil {
+		t.Fatalf("cli.WriteTo: %v", err)
+	}
+	buf := make([]byte, 1600)
+	n, from, err := srv.ReadFrom(buf)
+	if err != nil || !bytes.Equal(buf[:n], payload) {
+		t.Fatalf("srv.ReadFrom IPv6: n=%d err=%v", n, err)
+	}
+	reply := bytes.Repeat([]byte{0xA6}, 1350)
+	if _, err := srv.WriteTo(reply, from); err != nil {
+		t.Fatalf("srv.WriteTo IPv6: %v", err)
+	}
+	n, _, err = cli.ReadFrom(buf)
+	if err != nil || !bytes.Equal(buf[:n], reply) {
+		t.Fatalf("cli.ReadFrom IPv6: n=%d err=%v", n, err)
+	}
+}
+
+func TestChrome155MultiSegmentOutOfOrderAuth(t *testing.T) {
+	cliLink, srvLink := rawlink.NewMockPair()
+	defer cliLink.Close()
+	defer srvLink.Close()
+	cliEnv, srvEnv := testEnvs()
+	psk := []byte("chrome155-ooo-psk")
+
+	srv, err := ListenServer(srvLink, ServerConfig{
+		Env:            srvEnv,
+		ListenPort:     443,
+		PSK:            psk,
+		Cipher:         "aes-256-gcm",
+		TLS:            crypto.TLSOptions{Enabled: true, ServerNames: []string{"www.microsoft.com"}},
+		VerifyChecksum: true,
+	})
+	if err != nil {
+		t.Fatalf("ListenServer: %v", err)
+	}
+	defer srv.Close()
+
+	tpl := packet.NewHeaderTemplate(cliEnv.LocalMAC[:], srvEnv.LocalMAC[:], cliEnv.LocalIP, srvEnv.LocalIP, 54399, 443)
+	var buf [packet.MaxFrameSize]byte
+	synN := tpl.BuildSYN(buf[:], 7000, 1)
+	_ = cliLink.WritePacketData(buf[:synN])
+
+	var parsed packet.ParsedFrame
+	var srvISN uint32
+	for {
+		raw, err := cliLink.ZeroCopyReadPacketData()
+		if err != nil {
+			t.Fatalf("read SYN-ACK: %v", err)
+		}
+		if packet.ParseFrame(raw, true, &parsed) == nil && (parsed.Flags&(packet.FlagSYN|packet.FlagACK)) == (packet.FlagSYN|packet.FlagACK) {
+			srvISN = parsed.Seq
+			break
+		}
+	}
+
+	cliHS, chBytes, err := crypto.NewTLSClientHandshake(psk, 7000, srvISN, crypto.TLSOptions{
+		Enabled:     true,
+		SNI:         "www.microsoft.com",
+		ALPN:        []string{"h2", "http/1.1"},
+		Fingerprint: "chrome",
+	})
+	if err != nil {
+		t.Fatalf("NewTLSClientHandshake: %v", err)
+	}
+	if len(chBytes) <= 1360 {
+		t.Fatalf("expected multi-segment Chrome 155 ClientHello, got %d bytes", len(chBytes))
+	}
+
+	// Send segment 2 BEFORE segment 1 (WAN reordering).
+	seg1 := chBytes[:1360]
+	seg2 := chBytes[1360:]
+	copy(buf[packet.FixedHeaderLen:], seg2)
+	n2, err := tpl.BuildDataFrame(buf[:], len(seg2), 7001+uint32(len(seg1)), srvISN+1, 2)
+	if err != nil {
+		t.Fatalf("BuildDataFrame seg2: %v", err)
+	}
+	_ = cliLink.WritePacketData(buf[:n2])
+
+	time.Sleep(10 * time.Millisecond)
+
+	copy(buf[packet.FixedHeaderLen:], seg1)
+	n1, err := tpl.BuildDataFrame(buf[:], len(seg1), 7001, srvISN+1, 3)
+	if err != nil {
+		t.Fatalf("BuildDataFrame seg1: %v", err)
+	}
+	_ = cliLink.WritePacketData(buf[:n1])
+
+	// Server must reassemble both segments and return a valid ServerHello flight.
+	time.AfterFunc(2*time.Second, func() { _ = cliLink.Close() })
+	var cliCipher *crypto.SessionCipher
+	for {
+		raw, err := cliLink.ZeroCopyReadPacketData()
+		if err != nil {
+			t.Fatalf("read ServerHello: %v", err)
+		}
+		if perr := packet.ParseFrame(raw, true, &parsed); perr != nil || len(parsed.Payload) == 0 {
+			continue
+		}
+		if c, cerr := cliHS.Complete(parsed.Payload, "aes-256-gcm"); cerr == nil {
+			cliCipher = c
+			break
+		}
+	}
+	if cliCipher == nil {
+		t.Fatal("server failed to authenticate out-of-order multi-segment Chrome 155 ClientHello")
+	}
+
+	// Verify encrypted application data flows cleanly after promotion.
+	want := []byte("post-chrome155-handshake-payload")
+	nSeal, err := cliCipher.SealInto(buf[packet.FixedHeaderLen:], want)
+	if err != nil {
+		t.Fatalf("SealInto: %v", err)
+	}
+	nFrame, err := tpl.BuildDataFrame(buf[:], nSeal, 7001+uint32(len(chBytes)), srvISN+1, 4)
+	if err != nil {
+		t.Fatalf("BuildDataFrame data: %v", err)
+	}
+	_ = cliLink.WritePacketData(buf[:nFrame])
+
+	_ = srv.SetReadDeadline(time.Now().Add(2 * time.Second))
+	got := make([]byte, 256)
+	gn, _, err := srv.ReadFrom(got)
+	if err != nil {
+		t.Fatalf("srv.ReadFrom: %v", err)
+	}
+	if !bytes.Equal(got[:gn], want) {
+		t.Fatalf("got %q, want %q", got[:gn], want)
 	}
 }

@@ -7,12 +7,15 @@ import (
 	"context"
 	"crypto/rand"
 	"io"
+	"net/netip"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/sagernet/sing-box/protocol/internal/crypto"
 	"github.com/sagernet/sing-box/protocol/internal/faketcp"
 	"github.com/sagernet/sing-box/protocol/internal/rawlink"
+	M "github.com/sagernet/sing/common/metadata"
 )
 
 func TestFakeTCPCarrierLoopbackBrutal(t *testing.T) {
@@ -22,13 +25,13 @@ func TestFakeTCPCarrierLoopbackBrutal(t *testing.T) {
 
 	clientEnv := rawlink.NetEnv{
 		InterfaceName: "mock0",
-		LocalIP:       [4]byte{10, 0, 0, 2},
+		LocalIP:       netip.MustParseAddr("10.0.0.2"),
 		LocalMAC:      [6]byte{0x02, 0, 0, 0, 0, 2},
 		GatewayMAC:    [6]byte{0x02, 0, 0, 0, 0, 1},
 	}
 	serverEnv := rawlink.NetEnv{
 		InterfaceName: "mock0",
-		LocalIP:       [4]byte{10, 0, 0, 1},
+		LocalIP:       netip.MustParseAddr("10.0.0.1"),
 		LocalMAC:      [6]byte{0x02, 0, 0, 0, 0, 1},
 		GatewayMAC:    [6]byte{0x02, 0, 0, 0, 0, 2},
 	}
@@ -142,5 +145,114 @@ func TestFakeTCPCarrierLoopbackBrutal(t *testing.T) {
 	}
 	if !bytes.Equal(payload, got) {
 		t.Fatalf("echo mismatch")
+	}
+}
+
+func TestResolveFakeTCPServerIP(t *testing.T) {
+	orig := fakeTCPLookupNetIP
+	t.Cleanup(func() { fakeTCPLookupNetIP = orig })
+
+	v4a := netip.MustParseAddr("203.0.113.10")
+	v4b := netip.MustParseAddr("203.0.113.20")
+	v6a := netip.MustParseAddr("2001:db8::10")
+
+	fakeTCPLookupNetIP = func(_ context.Context, host string) ([]netip.Addr, error) {
+		if host == "v6only.example.com" {
+			return []netip.Addr{v6a}, nil
+		}
+		return []netip.Addr{v6a, v4a, v4b}, nil
+	}
+
+	// Default prefers IPv4 over IPv6.
+	got, err := resolveFakeTCPServerIP(context.Background(), "dual.example.com", "", netip.Addr{})
+	if err != nil || got != v4a {
+		t.Fatalf("default resolve = (%v, %v), want %v", got, err, v4a)
+	}
+
+	// Prefer stickiness prevents flapping across round-robin answers.
+	got, err = resolveFakeTCPServerIP(context.Background(), "dual.example.com", "", v4b)
+	if err != nil || got != v4b {
+		t.Fatalf("sticky resolve = (%v, %v), want %v", got, err, v4b)
+	}
+
+	// local_ip pins address family to IPv6.
+	got, err = resolveFakeTCPServerIP(context.Background(), "dual.example.com", "2001:db8::1", netip.Addr{})
+	if err != nil || got != v6a {
+		t.Fatalf("v6 pinned resolve = (%v, %v), want %v", got, err, v6a)
+	}
+
+	// IPv6-only domain falls back to IPv6 when local_ip is unset.
+	got, err = resolveFakeTCPServerIP(context.Background(), "v6only.example.com", "", netip.Addr{})
+	if err != nil || got != v6a {
+		t.Fatalf("v6only resolve = (%v, %v), want %v", got, err, v6a)
+	}
+}
+
+func TestFakeTCPDNSHotSwitch(t *testing.T) {
+	origLookup := fakeTCPLookupNetIP
+	t.Cleanup(func() { fakeTCPLookupNetIP = origLookup })
+
+	ip1 := netip.MustParseAddr("203.0.113.1")
+	ip2 := netip.MustParseAddr("203.0.113.2")
+	var current atomic.Pointer[netip.Addr]
+	current.Store(&ip1)
+
+	fakeTCPLookupNetIP = func(_ context.Context, _ string) ([]netip.Addr, error) {
+		return []netip.Addr{*current.Load()}, nil
+	}
+
+	var openCalls atomic.Int32
+	openMock := func(serverIP netip.Addr) (*faketcp.ClientMux, rawlink.NetEnv, error) {
+		openCalls.Add(1)
+		cLink, sLink := rawlink.NewMockPair()
+		t.Cleanup(func() {
+			_ = cLink.Close()
+			_ = sLink.Close()
+		})
+		return faketcp.NewClientMux(cLink, true), rawlink.NetEnv{
+			InterfaceName: "mock0",
+			LocalIP:       netip.MustParseAddr("10.0.0.2"),
+		}, nil
+	}
+
+	mux1, env1, err := openMock(ip1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	c := &client{
+		addr: M.Socksaddr{Fqdn: "node.example.com", Port: 443},
+		ctx:  ctx,
+		fakeState: &fakeTCPClientState{
+			mux:      mux1,
+			env:      env1,
+			serverIP: ip1,
+			isDomain: true,
+			openMux:  openMock,
+		},
+	}
+	defer c.fakeState.close()
+
+	// No DNS change -> no hot-switch.
+	c.refreshFakeTCPDNSOnce()
+	if got := c.fakeState.currentIP(); got != ip1 || openCalls.Load() != 1 {
+		t.Fatalf("unexpected switch on unchanged IP: ip=%v opens=%d", got, openCalls.Load())
+	}
+
+	// DNS changes to ip2 -> hot-switches mux and closes old mux.
+	current.Store(&ip2)
+	c.refreshFakeTCPDNSOnce()
+	muxNow, _, ipNow, err := c.fakeState.snapshot()
+	if err != nil {
+		t.Fatalf("snapshot after hot-switch: %v", err)
+	}
+	if ipNow != ip2 || muxNow == mux1 || openCalls.Load() != 2 {
+		t.Fatalf("hot-switch state mismatch: ip=%v sameMux=%v opens=%d", ipNow, muxNow == mux1, openCalls.Load())
+	}
+	// Old mux must be closed.
+	if _, err := mux1.ReservePort(); err == nil {
+		t.Fatal("expected old ClientMux to be closed after hot-switch")
 	}
 }

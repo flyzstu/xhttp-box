@@ -5,10 +5,16 @@ package crypto
 
 import (
 	"bytes"
+	"crypto/mlkem"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"net"
+	"sort"
+	"strings"
 	"testing"
 	"time"
 )
@@ -27,7 +33,13 @@ func TestTLSClientHelloParsedByStdlibCryptoTLS(t *testing.T) {
 			if err != nil {
 				t.Fatalf("NewTLSClientHandshake(%s): %v", fp, err)
 			}
-			if len(chBytes) > 1460 {
+			if fp == "chrome" {
+				// Chrome 155 ClientHello (~1923..2019B across 2 TCP segments due to X25519MLKEM768,
+				// trust_anchors, and BoringGREASEECH 144/176/208/240B payload family).
+				if len(chBytes) < 1900 || len(chBytes) > 2050 {
+					t.Fatalf("unexpected Chrome 155 ClientHello record length: %d bytes", len(chBytes))
+				}
+			} else if len(chBytes) > 1460 {
 				t.Fatalf("ClientHello too large for single TCP segment: %d bytes", len(chBytes))
 			}
 
@@ -229,5 +241,221 @@ func BenchmarkTLSSealOpenAESGCM(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		n, _ := tx.SealInto(wire[:], input)
 		_, _ = rx.OpenInto(plain[:], wire[:n])
+	}
+}
+
+func isTestGREASE(v uint16) bool {
+	return (v&0x0f0f) == 0x0a0a && (v>>8) == (v&0xff)
+}
+
+func computeClientHelloJA4(t *testing.T, record []byte) string {
+	t.Helper()
+	hs := record[5:]
+	off := 4 + 2 + 32 // type+len+legacy_version+random
+	sidLen := int(hs[off])
+	off += 1 + sidLen
+	csLen := int(binary.BigEndian.Uint16(hs[off : off+2]))
+	off += 2
+	var ciphers []uint16
+	for i := 0; i < csLen; i += 2 {
+		c := binary.BigEndian.Uint16(hs[off+i : off+i+2])
+		if !isTestGREASE(c) {
+			ciphers = append(ciphers, c)
+		}
+	}
+	off += csLen
+	compLen := int(hs[off])
+	off += 1 + compLen
+	extTotal := int(binary.BigEndian.Uint16(hs[off : off+2]))
+	off += 2
+	extsRaw := hs[off : off+extTotal]
+
+	var extIDs []uint16
+	var sigAlgs []uint16
+	extCount := 0
+	sniFlag := "i"
+	firstALPN := "00"
+	for len(extsRaw) >= 4 {
+		et := binary.BigEndian.Uint16(extsRaw[0:2])
+		el := int(binary.BigEndian.Uint16(extsRaw[2:4]))
+		eb := extsRaw[4 : 4+el]
+		extsRaw = extsRaw[4+el:]
+		if isTestGREASE(et) {
+			continue
+		}
+		extCount++
+		if et != tlsExtServerName && et != tlsExtALPN {
+			extIDs = append(extIDs, et)
+		}
+		switch et {
+		case tlsExtServerName:
+			sniFlag = "d"
+		case tlsExtALPN:
+			if len(eb) >= 4 {
+				pLen := int(eb[2])
+				proto := string(eb[3 : 3+pLen])
+				if len(proto) >= 2 {
+					firstALPN = proto[:1] + proto[len(proto)-1:]
+				}
+			}
+		case tlsExtSignatureAlgorithms:
+			sLen := int(binary.BigEndian.Uint16(eb[0:2]))
+			for i := 0; i < sLen; i += 2 {
+				sa := binary.BigEndian.Uint16(eb[2+i : 4+i])
+				if !isTestGREASE(sa) {
+					sigAlgs = append(sigAlgs, sa)
+				}
+			}
+		}
+	}
+
+	sort.Slice(ciphers, func(i, j int) bool { return ciphers[i] < ciphers[j] })
+	cStrs := make([]string, len(ciphers))
+	for i, c := range ciphers {
+		cStrs[i] = fmt.Sprintf("%04x", c)
+	}
+	cHash := sha256.Sum256([]byte(strings.Join(cStrs, ",")))
+
+	sort.Slice(extIDs, func(i, j int) bool { return extIDs[i] < extIDs[j] })
+	eStrs := make([]string, len(extIDs))
+	for i, e := range extIDs {
+		eStrs[i] = fmt.Sprintf("%04x", e)
+	}
+	saStrs := make([]string, len(sigAlgs))
+	for i, sa := range sigAlgs {
+		saStrs[i] = fmt.Sprintf("%04x", sa)
+	}
+	eHashInput := strings.Join(eStrs, ",") + "_" + strings.Join(saStrs, ",")
+	eHash := sha256.Sum256([]byte(eHashInput))
+
+	return fmt.Sprintf("t13%s%02d%02d%s_%s_%s",
+		sniFlag, len(ciphers), extCount, firstALPN,
+		hex.EncodeToString(cHash[:])[:12],
+		hex.EncodeToString(eHash[:])[:12],
+	)
+}
+
+func TestChrome155FingerprintAndJA4(t *testing.T) {
+	psk := []byte("chrome155-test-psk")
+	opts := TLSOptions{
+		Enabled:     true,
+		SNI:         "www.example.com",
+		ALPN:        []string{"h2", "http/1.1"},
+		Fingerprint: "chrome",
+	}
+	_, rec, err := NewTLSClientHandshake(psk, 1001, 2002, opts)
+	if err != nil {
+		t.Fatalf("NewTLSClientHandshake: %v", err)
+	}
+
+	// Exact JA4 match with refraction-networking/utls HelloChrome_155 & Xray hellochrome_155.
+	const wantJA4 = "t13d1517h2_8daaf6152771_cb7bf5808d99"
+	if got := computeClientHelloJA4(t, rec); got != wantJA4 {
+		t.Fatalf("Chrome 155 JA4 = %q, want %q", got, wantJA4)
+	}
+
+	hs := rec[5:]
+	off := 4 + 2 + 32
+	off += 1 + int(hs[off])
+	csLen := int(binary.BigEndian.Uint16(hs[off : off+2]))
+	off += 2 + csLen
+	off += 1 + int(hs[off])
+	extTotal := int(binary.BigEndian.Uint16(hs[off : off+2]))
+	off += 2
+	exts := hs[off : off+extTotal]
+
+	seen := map[uint16][]byte{}
+	count := 0
+	for len(exts) >= 4 {
+		et := binary.BigEndian.Uint16(exts[0:2])
+		el := int(binary.BigEndian.Uint16(exts[2:4]))
+		seen[et] = exts[4 : 4+el]
+		exts = exts[4+el:]
+		count++
+	}
+	if count != 19 {
+		t.Fatalf("expected 19 extensions (2 GREASE + 17), got %d", count)
+	}
+	if _, hasPad := seen[tlsExtPadding]; hasPad {
+		t.Fatal("Chrome 155 must not include RFC 7685 padding extension (0x0015)")
+	}
+	if _, hasOldALPS := seen[tlsExtALPS]; hasOldALPS {
+		t.Fatal("Chrome 155 must use new ALPS codepoint (0x44cd), not legacy 0x4469")
+	}
+	if alps, ok := seen[tlsExtALPSNew]; !ok || !bytes.Equal(alps, []byte{0x00, 0x03, 0x02, 'h', '2'}) {
+		t.Fatalf("unexpected ALPS new extension: ok=%v body=%x", ok, alps)
+	}
+	if ta, ok := seen[tlsExtTrustAnchors]; !ok || len(ta) != 186 {
+		t.Fatalf("unexpected trust_anchors extension: ok=%v len=%d (want 186)", ok, len(ta))
+	}
+	ech, ok := seen[tlsExtEncryptedClientHello]
+	if !ok || len(ech) < 42 || ech[0] != 0x00 {
+		t.Fatalf("unexpected GREASE ECH extension: ok=%v len=%d", ok, len(ech))
+	}
+	echPayLen := int(binary.BigEndian.Uint16(ech[40:42]))
+	if echPayLen != 144 && echPayLen != 176 && echPayLen != 208 && echPayLen != 240 {
+		t.Fatalf("GREASE ECH payload len = %d, want one of {144,176,208,240}", echPayLen)
+	}
+	if 42+echPayLen != len(ech) {
+		t.Fatalf("GREASE ECH len mismatch: header+payload=%d, extLen=%d", 42+echPayLen, len(ech))
+	}
+
+	ks := seen[tlsExtKeyShare][2:]
+	var hybridShare, x25519Share []byte
+	for len(ks) >= 4 {
+		grp := binary.BigEndian.Uint16(ks[0:2])
+		kl := int(binary.BigEndian.Uint16(ks[2:4]))
+		switch grp {
+		case tlsGroupX25519MLKEM768:
+			hybridShare = ks[4 : 4+kl]
+		case tlsGroupX25519:
+			x25519Share = ks[4 : 4+kl]
+		}
+		ks = ks[4+kl:]
+	}
+	if len(hybridShare) != 1216 || len(x25519Share) != 32 {
+		t.Fatalf("unexpected key shares: hybrid=%d x25519=%d", len(hybridShare), len(x25519Share))
+	}
+	if _, err := mlkem.NewEncapsulationKey768(hybridShare[:1184]); err != nil {
+		t.Fatalf("invalid ML-KEM-768 encapsulation key in X25519MLKEM768 share: %v", err)
+	}
+	if bytes.Equal(hybridShare[1184:], x25519Share) {
+		t.Fatal("X25519 share inside X25519MLKEM768 must be independent from standalone X25519 share")
+	}
+
+	saBody := seen[tlsExtSignatureAlgorithms]
+	if len(saBody) != 26 || !isTestGREASE(binary.BigEndian.Uint16(saBody[2:4])) ||
+		binary.BigEndian.Uint16(saBody[4:6]) != tlsSigMLDSA44 ||
+		binary.BigEndian.Uint16(saBody[6:8]) != tlsSigMLDSA65 ||
+		binary.BigEndian.Uint16(saBody[8:10]) != tlsSigMLDSA87 {
+		t.Fatalf("unexpected Chrome 155 signature_algorithms: %x", saBody)
+	}
+
+	// Per Xray-core #7539, ALPS must be omitted when ALPN is solely ["http/1.1"].
+	_, h1Rec, err := NewTLSClientHandshake(psk, 1002, 2003, TLSOptions{
+		Enabled:     true,
+		SNI:         "www.example.com",
+		ALPN:        []string{"http/1.1"},
+		Fingerprint: "chrome",
+	})
+	if err != nil {
+		t.Fatalf("NewTLSClientHandshake(http/1.1): %v", err)
+	}
+	hs = h1Rec[5:]
+	off = 4 + 2 + 32
+	off += 1 + int(hs[off])
+	csLen = int(binary.BigEndian.Uint16(hs[off : off+2]))
+	off += 2 + csLen
+	off += 1 + int(hs[off])
+	extTotal = int(binary.BigEndian.Uint16(hs[off : off+2]))
+	off += 2
+	exts = hs[off : off+extTotal]
+	for len(exts) >= 4 {
+		et := binary.BigEndian.Uint16(exts[0:2])
+		el := int(binary.BigEndian.Uint16(exts[2:4]))
+		if et == tlsExtALPSNew || et == tlsExtALPS {
+			t.Fatalf("ALPS extension (0x%04x) must be omitted when ALPN is single http/1.1", et)
+		}
+		exts = exts[4+el:]
 	}
 }

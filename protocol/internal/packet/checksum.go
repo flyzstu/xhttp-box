@@ -3,7 +3,10 @@
 // Adapted from filefox/kcp-over-tcp v1.0.0 (AGPL-3.0), 2026-12-16. Local imports and build constraints.
 package packet
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"net/netip"
+)
 
 // sumBytes accumulates the RFC 1071 one's-complement sum of 16-bit big-endian
 // words. On little-endian hosts eight bytes are loaded per step into separate
@@ -86,6 +89,28 @@ func PseudoHeaderSum(srcIP, dstIP [4]byte, proto uint8) uint32 {
 	sum += uint32(binary.BigEndian.Uint16(dstIP[2:4]))
 	sum += uint32(proto)
 	return sum
+}
+
+// PseudoHeaderSumV6 precomputes the constant portion of the IPv6 TCP pseudo-header sum
+// (srcIP + dstIP + nextHeader), excluding the variable TCP segment length.
+func PseudoHeaderSumV6(srcIP, dstIP [16]byte, proto uint8) uint32 {
+	var sum uint32
+	for i := 0; i < 16; i += 2 {
+		sum += uint32(binary.BigEndian.Uint16(srcIP[i : i+2]))
+		sum += uint32(binary.BigEndian.Uint16(dstIP[i : i+2]))
+	}
+	sum += uint32(proto)
+	return sum
+}
+
+// PseudoHeaderSumAddr dispatches to IPv4 or IPv6 pseudo-header precomputation.
+func PseudoHeaderSumAddr(srcIP, dstIP netip.Addr, proto uint8) uint32 {
+	srcIP = srcIP.Unmap()
+	dstIP = dstIP.Unmap()
+	if srcIP.Is6() || dstIP.Is6() {
+		return PseudoHeaderSumV6(srcIP.As16(), dstIP.As16(), proto)
+	}
+	return PseudoHeaderSum(srcIP.As4(), dstIP.As4(), proto)
 }
 
 // TCPChecksum computes the TCP checksum using a precomputed pseudo-header sum and the TCP segment.

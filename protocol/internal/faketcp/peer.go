@@ -7,11 +7,12 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"net"
+	"net/netip"
 	"sync"
 	"time"
 
+	"github.com/sagernet/sing-box/protocol/internal/crypto"
 	"github.com/sagernet/sing-box/protocol/internal/packet"
 )
 
@@ -94,22 +95,23 @@ type Hooks struct {
 }
 
 type PeerKey struct {
-	IP   [4]byte
+	IP   netip.Addr
 	Port uint16
 }
 
-// PeerAddr implements net.Addr for Fake-TCP peers.
+// PeerAddr implements net.Addr for Fake-TCP peers (IPv4 or IPv6).
 type PeerAddr struct {
-	IP   [4]byte
+	IP   netip.Addr
 	Port uint16
 	str  string
 }
 
-func NewPeerAddr(ip [4]byte, port uint16) *PeerAddr {
+func NewPeerAddr(ip netip.Addr, port uint16) *PeerAddr {
+	ip = ip.Unmap()
 	return &PeerAddr{
 		IP:   ip,
 		Port: port,
-		str:  fmt.Sprintf("%d.%d.%d.%d:%d", ip[0], ip[1], ip[2], ip[3], port),
+		str:  netip.AddrPortFrom(ip, port).String(),
 	}
 }
 
@@ -118,11 +120,19 @@ func (a *PeerAddr) String() string {
 	if a.str != "" {
 		return a.str
 	}
-	return fmt.Sprintf("%d.%d.%d.%d:%d", a.IP[0], a.IP[1], a.IP[2], a.IP[3], a.Port)
+	return netip.AddrPortFrom(a.IP, a.Port).String()
 }
 
 func (a *PeerAddr) Key() PeerKey {
 	return PeerKey{IP: a.IP, Port: a.Port}
+}
+
+func maxPlaintextForTemplate(c *crypto.SessionCipher, tpl *packet.HeaderTemplate) int {
+	m := c.MaxPlaintextLen()
+	if tpl.IsIPv6() {
+		m -= packet.IPv6HeaderLen - packet.IPv4HeaderLen
+	}
+	return m
 }
 
 // SeqAfter reports whether sequence number a is strictly after b in RFC 1982 32-bit serial arithmetic.

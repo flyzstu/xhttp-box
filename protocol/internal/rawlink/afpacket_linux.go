@@ -23,10 +23,41 @@ func htons(v uint16) uint16 {
 }
 
 // buildAFPacketBPF compiles a minimal kernel cBPF program filtering only the
-// target Fake-TCP IPv4/TCP flow (with dynamic IPv4 IHL handling).
+// target Fake-TCP IPv4, IPv6, or dual-stack IPv4+IPv6 TCP flow.
 func buildAFPacketBPF(spec FilterSpec) []unix.SockFilter {
+	if spec.IsServer && spec.DualStack {
+		return buildAFPacketBPFDualStackServer(spec.Port)
+	}
+	if spec.IsIPv6() {
+		return buildAFPacketBPFV6(spec)
+	}
+	return buildAFPacketBPFV4(spec)
+}
+
+func buildAFPacketBPFDualStackServer(port uint16) []unix.SockFilter {
+	p := uint32(port)
+	return []unix.SockFilter{
+		{Code: unix.BPF_LD | unix.BPF_H | unix.BPF_ABS, K: 12},                     // (0) EtherType
+		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: 0, Jf: 7, K: 0x0800},  // (1) IPv4? else -> (9)
+		{Code: unix.BPF_LD | unix.BPF_B | unix.BPF_ABS, K: 23},                     // (2) IPv4 proto
+		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: 0, Jf: 11, K: 6},      // (3) TCP? else -> drop (15)
+		{Code: unix.BPF_LD | unix.BPF_H | unix.BPF_ABS, K: 20},                     // (4) IPv4 frag flags/offset
+		{Code: unix.BPF_JMP | unix.BPF_JSET | unix.BPF_K, Jt: 9, Jf: 0, K: 0x1fff}, // (5) fragmented? -> drop (15)
+		{Code: unix.BPF_LDX | unix.BPF_B | unix.BPF_MSH, K: 14},                    // (6) X = IPv4 IHL
+		{Code: unix.BPF_LD | unix.BPF_H | unix.BPF_IND, K: 16},                     // (7) TCP dst port
+		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: 5, Jf: 6, K: p},       // (8) == port -> accept (14) else drop (15)
+		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: 0, Jf: 5, K: 0x86DD},  // (9) IPv6? else -> drop (15)
+		{Code: unix.BPF_LD | unix.BPF_B | unix.BPF_ABS, K: 20},                     // (10) IPv6 next header
+		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: 0, Jf: 3, K: 6},       // (11) TCP? else -> drop (15)
+		{Code: unix.BPF_LD | unix.BPF_H | unix.BPF_ABS, K: 56},                     // (12) IPv6 TCP dst port
+		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: 0, Jf: 1, K: p},       // (13) == port -> accept (14) else drop (15)
+		{Code: unix.BPF_RET | unix.BPF_K, K: 1600},                                 // (14) accept
+		{Code: unix.BPF_RET | unix.BPF_K, K: 0},                                    // (15) drop
+	}
+}
+
+func buildAFPacketBPFV4(spec FilterSpec) []unix.SockFilter {
 	var f []unix.SockFilter
-	// Helper to append jump placeholders resolved at the end to accept/drop.
 	const (
 		jmpDrop   = 0xFE
 		jmpAccept = 0xFF
@@ -44,45 +75,139 @@ func buildAFPacketBPF(spec FilterSpec) []unix.SockFilter {
 	)
 
 	if spec.IsServer {
-		if spec.LocalIP != ([4]byte{}) {
-			dstIP := binary.BigEndian.Uint32(spec.LocalIP[:])
+		if spec.LocalIP.IsValid() && !spec.LocalIP.IsUnspecified() {
+			ip4 := spec.LocalIP.Unmap().As4()
+			dstIP := binary.BigEndian.Uint32(ip4[:])
 			f = append(f,
 				unix.SockFilter{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: 30},
 				unix.SockFilter{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: 0, Jf: jmpDrop, K: dstIP},
 			)
 		}
-	} else {
-		srcIP := binary.BigEndian.Uint32(spec.RemoteIP[:])
-		dstIP := binary.BigEndian.Uint32(spec.LocalIP[:])
+		// Non-fragmented IPv4 check (Flags/FragOffset at 14+6=20, mask 0x1fff == 0)
 		f = append(f,
-			unix.SockFilter{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: 26},
-			unix.SockFilter{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: 0, Jf: jmpDrop, K: srcIP},
+			unix.SockFilter{Code: unix.BPF_LD | unix.BPF_H | unix.BPF_ABS, K: 20},
+			unix.SockFilter{Code: unix.BPF_JMP | unix.BPF_JSET | unix.BPF_K, Jt: jmpDrop, Jf: 0, K: 0x1fff},
+			unix.SockFilter{Code: unix.BPF_LDX | unix.BPF_B | unix.BPF_MSH, K: 14},
+			unix.SockFilter{Code: unix.BPF_LD | unix.BPF_H | unix.BPF_IND, K: 16},
+			unix.SockFilter{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: jmpAccept, Jf: jmpDrop, K: uint32(spec.Port)},
+		)
+		return finalizeAFPacketBPF(f, jmpAccept, jmpDrop)
+	}
+
+	if spec.LocalIP.IsValid() && !spec.LocalIP.IsUnspecified() {
+		ip4 := spec.LocalIP.Unmap().As4()
+		dstIP := binary.BigEndian.Uint32(ip4[:])
+		f = append(f,
 			unix.SockFilter{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: 30},
 			unix.SockFilter{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: 0, Jf: jmpDrop, K: dstIP},
 		)
 	}
-
-	// Non-fragmented IPv4 check (Flags/FragOffset at 14+6=20, mask 0x1fff == 0)
+	// Non-fragmented IPv4 check + X = IPv4 header length
 	f = append(f,
 		unix.SockFilter{Code: unix.BPF_LD | unix.BPF_H | unix.BPF_ABS, K: 20},
 		unix.SockFilter{Code: unix.BPF_JMP | unix.BPF_JSET | unix.BPF_K, Jt: jmpDrop, Jf: 0, K: 0x1fff},
-	)
-
-	// X = 4 * (byte[14] & 0x0f) = IPv4 header length
-	f = append(f,
 		unix.SockFilter{Code: unix.BPF_LDX | unix.BPF_B | unix.BPF_MSH, K: 14},
 	)
 
-	// TCP port match: server checks dst port [X+16], client checks src port [X+14]
-	portOff := uint32(14)
-	if spec.IsServer {
-		portOff = 16
+	peers := spec.clientPeers()
+	// Keep cBPF jump offsets strictly within uint8 bounds (<254 insns); >50 peers fall back to localIP+TCP match.
+	if len(peers) == 0 || len(peers) > 50 {
+		return finalizeAFPacketBPF(f, jmpAccept, jmpDrop)
 	}
-	f = append(f,
-		unix.SockFilter{Code: unix.BPF_LD | unix.BPF_H | unix.BPF_IND, K: portOff},
-		unix.SockFilter{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: jmpAccept, Jf: jmpDrop, K: uint32(spec.Port)},
+	for idx, p := range peers {
+		r4 := p.RemoteIP.Unmap().As4()
+		srcIP := binary.BigEndian.Uint32(r4[:])
+		isLast := idx == len(peers)-1
+		jfSrc := uint8(2)
+		jfPort := uint8(0)
+		if isLast {
+			jfSrc = jmpDrop
+			jfPort = jmpDrop
+		}
+		f = append(f,
+			unix.SockFilter{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: 26},
+			unix.SockFilter{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: 0, Jf: jfSrc, K: srcIP},
+			unix.SockFilter{Code: unix.BPF_LD | unix.BPF_H | unix.BPF_IND, K: 14},
+			unix.SockFilter{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: jmpAccept, Jf: jfPort, K: uint32(p.Port)},
+		)
+	}
+	return finalizeAFPacketBPF(f, jmpAccept, jmpDrop)
+}
+
+func buildAFPacketBPFV6(spec FilterSpec) []unix.SockFilter {
+	var f []unix.SockFilter
+	const (
+		jmpDrop   = 0xFE
+		jmpAccept = 0xFF
 	)
 
+	// EtherType == 0x86DD (IPv6)
+	f = append(f,
+		unix.SockFilter{Code: unix.BPF_LD | unix.BPF_H | unix.BPF_ABS, K: 12},
+		unix.SockFilter{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: 0, Jf: jmpDrop, K: 0x86DD},
+	)
+	// IPv6 Next Header == 6 (TCP) at offset 14+6=20
+	f = append(f,
+		unix.SockFilter{Code: unix.BPF_LD | unix.BPF_B | unix.BPF_ABS, K: 20},
+		unix.SockFilter{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: 0, Jf: jmpDrop, K: 6},
+	)
+
+	appendIPv6Match := func(baseOff uint32, ip16 [16]byte, jfWord [4]uint8) {
+		for w := range 4 {
+			val := binary.BigEndian.Uint32(ip16[w*4 : w*4+4])
+			f = append(f,
+				unix.SockFilter{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: baseOff + uint32(w*4)},
+				unix.SockFilter{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: 0, Jf: jfWord[w], K: val},
+			)
+		}
+	}
+
+	if spec.IsServer {
+		if spec.LocalIP.IsValid() && !spec.LocalIP.IsUnspecified() {
+			// IPv6 DstAddr at offset 14+24=38
+			appendIPv6Match(38, spec.LocalIP.Unmap().As16(), [4]uint8{jmpDrop, jmpDrop, jmpDrop, jmpDrop})
+		}
+		// TCP DstPort at offset 14+40+2=56
+		f = append(f,
+			unix.SockFilter{Code: unix.BPF_LD | unix.BPF_H | unix.BPF_ABS, K: 56},
+			unix.SockFilter{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: jmpAccept, Jf: jmpDrop, K: uint32(spec.Port)},
+		)
+		return finalizeAFPacketBPF(f, jmpAccept, jmpDrop)
+	}
+
+	// Client mode: match IPv6 DstAddr == LocalIP at offset 38
+	if spec.LocalIP.IsValid() && !spec.LocalIP.IsUnspecified() {
+		appendIPv6Match(38, spec.LocalIP.Unmap().As16(), [4]uint8{jmpDrop, jmpDrop, jmpDrop, jmpDrop})
+	}
+
+	peers := spec.clientPeers()
+	// Each IPv6 peer check emits 10 instructions (8 for SrcAddr + 2 for SrcPort);
+	// keep total program < 254 insns so uint8 cBPF jump offsets never overflow.
+	if len(peers) == 0 || len(peers) > 20 {
+		return finalizeAFPacketBPF(f, jmpAccept, jmpDrop)
+	}
+
+	for idx, p := range peers {
+		isLast := idx == len(peers)-1
+		jfWords := [4]uint8{8, 6, 4, 2}
+		jfPort := uint8(0)
+		if isLast {
+			jfWords = [4]uint8{jmpDrop, jmpDrop, jmpDrop, jmpDrop}
+			jfPort = jmpDrop
+		}
+		// IPv6 SrcAddr at offset 14+8=22
+		appendIPv6Match(22, p.RemoteIP.Unmap().As16(), jfWords)
+		// TCP SrcPort at offset 14+40+0=54
+		f = append(f,
+			unix.SockFilter{Code: unix.BPF_LD | unix.BPF_H | unix.BPF_ABS, K: 54},
+			unix.SockFilter{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: jmpAccept, Jf: jfPort, K: uint32(p.Port)},
+		)
+	}
+
+	return finalizeAFPacketBPF(f, jmpAccept, jmpDrop)
+}
+
+func finalizeAFPacketBPF(f []unix.SockFilter, jmpAccept, jmpDrop uint8) []unix.SockFilter {
 	acceptIdx := len(f)
 	dropIdx := acceptIdx + 1
 	f = append(f,

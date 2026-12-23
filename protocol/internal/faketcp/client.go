@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -20,7 +21,7 @@ import (
 
 type ClientConfig struct {
 	Env               rawlink.NetEnv
-	ServerIP          [4]byte
+	ServerIP          netip.Addr
 	ServerPort        uint16
 	PSK               []byte
 	Cipher            string
@@ -94,6 +95,8 @@ func DialClientOnMux(ctx context.Context, mux *ClientMux, cfg ClientConfig) (*Cl
 }
 
 func dialClientInternal(ctx context.Context, link rawlink.RawLink, mux *ClientMux, cfg ClientConfig) (*ClientConn, error) {
+	cfg.ServerIP = cfg.ServerIP.Unmap()
+	cfg.Env.LocalIP = cfg.Env.LocalIP.Unmap()
 	if cfg.Cipher == "" {
 		cfg.Cipher = "aes-256-gcm"
 	}
@@ -303,20 +306,35 @@ func (c *ClientConn) sendACK(seq, ack uint32) error {
 }
 
 func (c *ClientConn) sendRawPayload(payload []byte, seq, ack uint32) error {
-	buf := c.pool.Get()
-	copy(buf[packet.FixedHeaderLen:], payload)
-	win := c.winTrack.advertise(len(c.rxCh), cap(c.rxCh), seq)
-	n, err := c.tpl.BuildDataFrameWithOpts(buf[:], len(payload), seq, ack, packet.FlagPSH|packet.FlagACK, win, c.nextIPID())
-	if err != nil {
+	const maxSeg = 1360
+	hdrLen := c.tpl.HeaderLen()
+	for off := 0; off < len(payload) || (len(payload) == 0 && off == 0); {
+		end := min(off+maxSeg, len(payload))
+		seg := payload[off:end]
+		flags := packet.FlagACK
+		if end == len(payload) {
+			flags = packet.FlagPSH | packet.FlagACK
+		}
+		buf := c.pool.Get()
+		copy(buf[hdrLen:], seg)
+		win := c.winTrack.advertise(len(c.rxCh), cap(c.rxCh), seq+uint32(off))
+		n, err := c.tpl.BuildDataFrameWithOpts(buf[:], len(seg), seq+uint32(off), ack, flags, win, c.nextIPID())
+		if err != nil {
+			c.pool.Put(buf)
+			return err
+		}
+		err = c.writer(buf[:n])
 		c.pool.Put(buf)
-		return err
-	}
-	err = c.writer(buf[:n])
-	c.pool.Put(buf)
-	if err == nil {
+		if err != nil {
+			return err
+		}
 		c.lastTxNano.Store(time.Now().UnixNano())
+		if len(payload) == 0 {
+			break
+		}
+		off = end
 	}
-	return err
+	return nil
 }
 
 func (c *ClientConn) handleFrame(pkt *packet.ParsedFrame) {
@@ -436,7 +454,7 @@ func (c *ClientConn) handleFrame(pkt *packet.ParsedFrame) {
 		c.cfg.Hooks.OnRx(len(plain))
 	}
 	if c.cfg.Hooks.OnWireRx != nil {
-		c.cfg.Hooks.OnWireRx(packet.FixedHeaderLen + len(pkt.Payload))
+		c.cfg.Hooks.OnWireRx(c.tpl.HeaderLen() + len(pkt.Payload))
 	}
 
 	select {
@@ -591,12 +609,13 @@ func (c *ClientConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 	if cipher == nil {
 		return 0, ErrConnClosed
 	}
-	if len(p) > cipher.MaxPlaintextLen() {
+	if len(p) > maxPlaintextForTemplate(cipher, &c.tpl) {
 		return 0, packet.ErrPayloadTooLarge
 	}
 
 	frame := c.pool.Get()
-	sealedLen, err := cipher.SealInto(frame[packet.FixedHeaderLen:], p)
+	hdrLen := c.tpl.HeaderLen()
+	sealedLen, err := cipher.SealInto(frame[hdrLen:], p)
 	if err != nil {
 		c.pool.Put(frame)
 		if errors.Is(err, crypto.ErrCounterExhausted) {
