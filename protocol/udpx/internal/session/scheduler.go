@@ -58,12 +58,15 @@ func (s *session) nextTimerAt(now time.Time) (timerKind, time.Time) {
 			}
 		}
 	}
-	if !s.sending && !s.pacingAt.IsZero() {
+	if !s.writeBusy() && !s.pacingAt.IsZero() {
 		consider(timerPacing, s.pacingAt)
-	} else if !s.sending && s.hasSendableWork(now) {
+	} else if !s.writeBusy() && s.hasSendableWork(now) {
 		if wait := s.pacingWaitAt(now, datagramBudget); wait > 0 {
 			consider(timerPacing, now.Add(wait))
 		}
+	}
+	if at, ok := s.nextACKAt(); ok {
+		consider(timerACK, at)
 	}
 	if at, ok := s.nextDgramExpiry(); ok {
 		consider(timerDatagram, at)
@@ -94,10 +97,15 @@ func (s *session) nextPingAt() time.Time {
 }
 
 func (s *session) nextLossAt() (time.Time, bool) {
+	if s.inflight == 0 {
+		return time.Time{}, false
+	}
 	var best time.Time
 	found := false
-	for _, rec := range s.recordList {
-		if !rec.inflight || rec.lost || rec.settled {
+	s.advanceFirstActiveRec()
+	for i := s.firstActiveRec; i < len(s.recordList); i++ {
+		rec := s.recordList[i]
+		if !rec.inflight || rec.writing || rec.lost || rec.settled {
 			continue
 		}
 		at := rec.at.Add(s.pathRTO(rec.route))
@@ -128,6 +136,8 @@ func (s *session) onTimer() {
 	switch kind {
 	case timerPacing:
 		// schedule() below picks the send.
+	case timerACK:
+		s.flushPendingACKs(now, false)
 	case timerDatagram:
 		s.purgeExpiredDatagrams(now)
 	case timerLoss:
@@ -135,7 +145,7 @@ func (s *session) onTimer() {
 	case timerPing:
 		if !now.Before(s.nextPingAt()) {
 			s.lastPingAt = now
-			if !s.sending && s.inflight < maxInflight {
+			if !s.writeBusy() && s.inflight < maxInflight {
 				if ok, route, _ := s.allowSend(now, datagramBudget, classControl); ok {
 					s.statPingsSent.Add(1)
 					o := &op{kind: opPing, body: wire.PingBody{}, transient: true}
@@ -445,12 +455,21 @@ func (s *session) pickDataUnqueued(now time.Time) *sendJob {
 	return nil
 }
 
-// schedule picks at most one packet per loop pass: the single-writer loop
-// never blocks on I/O. ACK bypasses CC via its own bounded queue; other
+// schedule dispatches up to maxSendBurst packets per loop pass without
+// blocking on I/O. ACK bypasses CC via its own bounded queue; other
 // frames are gated by CC. Control is preferred but yields after 4 packets;
 // data opportunities alternate between DATAGRAM and STREAM.
 func (s *session) schedule() {
-	dispatched := s.schedulePass()
+	dispatched := false
+	for range maxSendBurst {
+		if !s.schedulePass() {
+			break
+		}
+		dispatched = true
+		if s.closed || s.shutdownDone || s.writeBusy() {
+			break
+		}
+	}
 	if s.observe == nil {
 		return
 	}
@@ -465,11 +484,12 @@ func (s *session) schedule() {
 // packet; schedule charges the outcome to the observe state.
 func (s *session) schedulePass() bool {
 	s.pacingAt = time.Time{}
-	if s.sending || s.closed || s.shutdownDone {
+	if s.writeBusy() || s.closed || s.shutdownDone {
 		return false
 	}
 	s.retryFECRollback()
 	now := s.clock.Now()
+	s.flushPendingACKs(now, false)
 	s.purgeExpiredDatagrams(now)
 	// ACK-only replies never generate ACKs and bypass CC.
 	if len(s.ackQ) > 0 {
@@ -493,8 +513,9 @@ func (s *session) schedulePass() bool {
 	}
 	if s.m2 != nil && len(s.m2.parity) > 0 {
 		if ok, route, wait := s.allowSend(now, wire.ShardSize, classControl); ok {
-			b := (*wire.Member)(&s.m2.parity[0])
+			sh := s.m2.parity[0]
 			s.m2.parity = s.m2.parity[1:]
+			b := (*wire.Member)(&sh)
 			s.dispatchSend(sendJob{op: &op{kind: opDatagram, transient: true}, body: b, size: wire.ShardSize, route: route})
 			return true
 		} else if wait > 0 {

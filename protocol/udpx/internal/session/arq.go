@@ -84,6 +84,7 @@ type sendRecord struct {
 	op              *op
 	size            int
 	at              time.Time
+	writing         bool
 	inflight        bool
 	lost            bool
 	acked           bool

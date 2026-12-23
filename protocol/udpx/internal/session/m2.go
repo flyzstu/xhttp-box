@@ -20,7 +20,7 @@ type PathEvent struct {
 	Confirmed, Validated, Retired bool
 }
 type route struct {
-	recent         []uint64
+	recent         []wire.Range // descending, non-overlapping, non-adjacent, <= wire.MaxACKRanges
 	id             uint16
 	generation     uint64
 	cc             contract.CongestionControl
@@ -335,7 +335,7 @@ var ErrBusy = errors.New("udpx: pending write or parity, retry after drain")
 
 func (s *session) seal() error {
 	m := s.m2
-	if s.sending || len(m.parity) > 0 {
+	if s.hasPendingWrites() || len(m.parity) > 0 {
 		return ErrBusy
 	}
 	if len(s.ops) >= maxConnSendSegs+128 {
@@ -479,33 +479,70 @@ func (r *sendRecord) rtt(s *session) time.Duration {
 }
 
 func (p *route) recordRecv(pn uint64) {
-	for i, n := range p.recent {
-		if n == pn {
-			p.recent = append(p.recent[:i], p.recent[i+1:]...)
-			break
+	if pn == 0 {
+		return
+	}
+	rs := p.recent
+	// Fast path: pn extends the highest range (most common ordered arrival).
+	if len(rs) > 0 {
+		if pn == rs[0].Hi+1 {
+			rs[0].Hi = pn
+			return
+		}
+		if pn >= rs[0].Lo && pn <= rs[0].Hi {
+			return
+		}
+		if pn > rs[0].Hi+1 {
+			rs = append(rs, wire.Range{})
+			copy(rs[1:], rs)
+			rs[0] = wire.Range{Lo: pn, Hi: pn}
+			if len(rs) > wire.MaxACKRanges {
+				rs = rs[:wire.MaxACKRanges]
+			}
+			p.recent = rs
+			return
+		}
+	} else {
+		p.recent = append(p.recent, wire.Range{Lo: pn, Hi: pn})
+		return
+	}
+	// General path: find insertion point in descending order and merge adjacent.
+	i := 0
+	for i < len(rs) && pn < rs[i].Lo {
+		i++
+	}
+	if i < len(rs) && pn >= rs[i].Lo && pn <= rs[i].Hi {
+		return
+	}
+	// Check merge with rs[i-1] (higher) and rs[i] (lower).
+	mergeHigh := i > 0 && pn+1 == rs[i-1].Lo
+	mergeLow := i < len(rs) && pn == rs[i].Hi+1
+	switch {
+	case mergeHigh && mergeLow:
+		rs[i-1].Lo = rs[i].Lo
+		rs = append(rs[:i], rs[i+1:]...)
+	case mergeHigh:
+		rs[i-1].Lo = pn
+	case mergeLow:
+		rs[i].Hi = pn
+	default:
+		rs = append(rs, wire.Range{})
+		copy(rs[i+1:], rs[i:])
+		rs[i] = wire.Range{Lo: pn, Hi: pn}
+		if len(rs) > wire.MaxACKRanges {
+			rs = rs[:wire.MaxACKRanges]
 		}
 	}
-	if len(p.recent) >= 8 {
-		p.recent = p.recent[len(p.recent)-7:]
-	}
-	p.recent = append(p.recent, pn)
+	p.recent = rs
+}
+
+func (p *route) hasGap() bool {
+	return len(p.recent) > 1
 }
 
 // Repeat recent positive acknowledgments on the same path. Never infer
 // receipt from a gap, including PN gaps filled by ACK-only packets.
 func (p *route) ackRanges(pn uint64) []wire.Range {
 	p.recordRecv(pn)
-	nums := slices.Clone(p.recent)
-	slices.Sort(nums)
-	var ranges []wire.Range
-	for i := len(nums) - 1; i >= 0; i-- {
-		n := nums[i]
-		last := len(ranges) - 1
-		if last >= 0 && ranges[last].Lo-1 == n {
-			ranges[last].Lo = n
-		} else {
-			ranges = append(ranges, wire.Range{Lo: n, Hi: n})
-		}
-	}
-	return ranges
+	return slices.Clone(p.recent)
 }

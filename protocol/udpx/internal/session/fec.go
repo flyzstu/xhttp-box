@@ -13,10 +13,12 @@ import (
 )
 
 type encoder struct {
-	k, r   byte
-	group  uint64
-	data   [][]byte
-	staged *contract.Shard
+	k, r       byte
+	group      uint64
+	data       [][]byte
+	staged     *contract.Shard
+	rs         reedsolomon.Encoder
+	rsK, rsR   byte
 }
 
 var _ contract.FECEncoder = (*encoder)(nil)
@@ -54,10 +56,14 @@ func (e *encoder) Commit() ([]contract.Shard, error) {
 		return nil, nil
 	}
 	defer e.Abandon()
-	rs, err := reedsolomon.New(int(e.k), int(e.r))
-	if err != nil {
-		return nil, err
+	if e.rs == nil || e.rsK != e.k || e.rsR != e.r {
+		rs, err := reedsolomon.New(int(e.k), int(e.r))
+		if err != nil {
+			return nil, err
+		}
+		e.rs, e.rsK, e.rsR = rs, e.k, e.r
 	}
+	rs := e.rs
 	out := make([]contract.Shard, e.r)
 	for i := range out {
 		out[i] = contract.Shard{Group: e.group, Index: e.k + byte(i), K: e.k, R: e.r}
@@ -73,9 +79,11 @@ type group struct {
 	created, until time.Time
 }
 type decoder struct {
-	high uint64
-	live map[uint64]*group
-	done [128]uint64
+	high     uint64
+	live     map[uint64]*group
+	done     [128]uint64
+	rs       reedsolomon.Encoder
+	rsK, rsR byte
 }
 
 var _ contract.FECDecoder = (*decoder)(nil)
@@ -169,11 +177,15 @@ func (d *decoder) Add(now time.Time, rtt time.Duration, m contract.Shard) ([][]b
 	if len(missing) == 0 {
 		return nil, nil
 	}
-	rs, err := reedsolomon.New(int(m.K), int(m.R))
-	if err != nil {
-		return nil, err
+	if d.rs == nil || d.rsK != m.K || d.rsR != m.R {
+		rs, err := reedsolomon.New(int(m.K), int(m.R))
+		if err != nil {
+			return nil, err
+		}
+		d.rs, d.rsK, d.rsR = rs, m.K, m.R
 	}
-	if err = rs.ReconstructData(g.parts); err != nil {
+	rs := d.rs
+	if err := rs.ReconstructData(g.parts); err != nil {
 		return nil, err
 	}
 	var out [][]byte

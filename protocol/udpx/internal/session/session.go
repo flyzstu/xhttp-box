@@ -13,6 +13,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"sort"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -29,16 +30,22 @@ const (
 	datagramBudget        = wire.MaxDatagramSize
 	maxStreamChunk        = wire.MaxStreamData
 
-	initialCredit    uint64 = 1048576
-	creditStep       uint64 = 262144
-	maxStreamRecv           = 1024 * 1024 // per stream, ordered + reordered
-	maxConnRecv             = 16 * 1024 * 1024
+	initialCredit    uint64 = 4 * 1024 * 1024
+	creditStep       uint64 = 1024 * 1024
+	maxStreamRecv           = 4 * 1024 * 1024 // per stream, ordered + reordered
+	maxConnRecv             = 32 * 1024 * 1024
 	maxRecvPNs              = 4096
 	maxInflight             = 4096
 	maxSendRecords          = 16384 // current + historical per path
 	maxRetries              = 8
 	maxACKQueue             = 64
 	maxControlStreak        = 4
+
+	sendPipelineDepth    = 64
+	maxSendBurst         = 16
+	maxRecvBatch         = 16
+	ackCoalesceThreshold = 4
+	ackCoalesceDelay     = 3 * time.Millisecond
 
 	maxActiveStreams = 64
 	maxAcceptQueue   = 64
@@ -152,10 +159,23 @@ type sendJob struct {
 	path  uint16
 	route *route
 	op    *op
+	rec   *sendRecord
 	body  wire.Body
 	size  int
 	pn    uint64 // allocated by the loop before the write
 	probe bool
+}
+
+type sendResult struct {
+	rec *sendRecord
+	err error
+}
+
+var pktBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, wire.MaxDatagramSize)
+		return &b
+	},
 }
 
 type recvEvent struct {
@@ -209,6 +229,14 @@ type ackTarget struct {
 	pn   uint64
 	path uint16
 }
+
+type ackPendingEntry struct {
+	path  uint16
+	pn    uint64
+	count int
+	dueAt time.Time
+}
+
 type session struct {
 	version byte
 	m2      *experiment
@@ -220,8 +248,8 @@ type session struct {
 	reqQ   chan *request
 	recvQ  chan recvEvent
 	sendCh chan sendJob
-	// sendDone carries the single outstanding write result; buffered 1.
-	sendDone chan error
+	// sendDone carries write completion results for the pipelined writer.
+	sendDone chan sendResult
 
 	ctx        context.Context
 	cancel     context.CancelCauseFunc
@@ -246,6 +274,7 @@ type session struct {
 	fecAuto         *fecAutoState
 	sendRecords     map[uint64]*sendRecord
 	recordList      []*sendRecord // insertion order for eviction
+	firstActiveRec  int           // lowest recordList index that may still be inflight/writing
 	ops             []*op
 	earlyACKs       map[uint64]time.Time
 	inflight        int
@@ -268,7 +297,9 @@ type session struct {
 	recvHighest uint64
 	recvBitmap  [maxRecvPNs / 64]uint64
 
-	ackQ          []ackTarget // bounded, ACK may be dropped when full
+	ackQ          []ackTarget       // bounded, ACK may be dropped when full
+	ackPending    []ackPendingEntry // M2 delayed ACK coalescing per path
+	ackLastRecvPN map[uint16]uint64 // M2 last received PN per path for gap detection
 	controlStreak int
 	roundRobin    []*stream
 	rrIndex       int
@@ -287,8 +318,9 @@ type session struct {
 	timerAt   time.Time
 	pacingAt  time.Time
 
-	sending      bool
-	pendingSend  *sendRecord // record of the outstanding write
+	sending        bool // retained for test hooks; use writeBusy()/hasPendingWrites()
+	inFlightWrites int
+	pendingSend    *sendRecord // last dispatched record (legacy)
 	closed       bool
 	shutdownDone bool
 	closeErr     error
@@ -319,6 +351,7 @@ type timerKind uint8
 const (
 	timerNone timerKind = iota
 	timerPacing
+	timerACK
 	timerLoss
 	timerPing
 	timerClose
@@ -360,8 +393,8 @@ func start(client bool, io contract.PacketIO, clock contract.Clock, m2 bool) *se
 		cc:               newFixedWindowCC(clock),
 		reqQ:             make(chan *request),
 		recvQ:            make(chan recvEvent, 256),
-		sendCh:           make(chan sendJob),
-		sendDone:         make(chan error, 1),
+		sendCh:           make(chan sendJob, sendPipelineDepth),
+		sendDone:         make(chan sendResult, sendPipelineDepth),
 		ctx:              ctx,
 		cancel:           cancel,
 		done:             make(chan struct{}),
@@ -398,6 +431,21 @@ func start(client bool, io contract.PacketIO, clock contract.Clock, m2 bool) *se
 	return s
 }
 
+func (s *session) pipelineLimit() int {
+	if s.m2 == nil {
+		return 1
+	}
+	return sendPipelineDepth
+}
+
+func (s *session) writeBusy() bool {
+	return s.sending || s.inFlightWrites >= s.pipelineLimit()
+}
+
+func (s *session) hasPendingWrites() bool {
+	return s.sending || s.inFlightWrites > 0
+}
+
 func (s *session) run() {
 	defer close(s.done)
 	if s.pathCh != nil {
@@ -414,9 +462,25 @@ func (s *session) run() {
 			s.refreshPaths()
 		case ev := <-s.recvQ:
 			s.handleFrame(ev)
-		case err := <-s.sendDone:
-			s.sending = false
-			s.onSendResult(err)
+			for i := 1; i < maxRecvBatch && !s.closed; i++ {
+				select {
+				case ev = <-s.recvQ:
+					s.handleFrame(ev)
+				default:
+					i = maxRecvBatch
+				}
+			}
+		case res := <-s.sendDone:
+			s.onSendResult(res)
+		drainSendDone:
+			for !s.closed {
+				select {
+				case res = <-s.sendDone:
+					s.onSendResult(res)
+				default:
+					break drainSendDone
+				}
+			}
 		case <-s.timerChan():
 			s.onTimer()
 		}
@@ -462,8 +526,9 @@ func (s *session) readLoop() {
 		if frame.Type == wire.TypeStream {
 			body := frame.Body.(*wire.StreamBody)
 			if len(body.Data) > 0 {
-				ev.data = make([]byte, len(body.Data))
-				copy(ev.data, body.Data)
+				// pkt.Bytes is an independent buffer per Receive call; avoid
+				// an extra per-packet allocation and copy on the hot path.
+				ev.data = body.Data
 			}
 		}
 		select {
@@ -481,18 +546,23 @@ func (s *session) writeLoop() {
 		case <-s.ctx.Done():
 			return
 		case job := <-s.sendCh:
-			buf := make([]byte, job.size)
-			if _, err := wire.EncodeVersion(s.version, buf, job.path, job.pn, job.body); err != nil {
-				select {
-				case s.sendDone <- err:
-				case <-s.ctx.Done():
-					return
-				}
-				continue
+			var bp *[]byte
+			var buf []byte
+			if job.size <= wire.MaxDatagramSize {
+				bp = pktBufPool.Get().(*[]byte)
+				buf = (*bp)[:job.size]
+			} else {
+				buf = make([]byte, job.size)
 			}
-			err := s.io.Send(s.ctx, contract.Packet{Path: job.path, Bytes: buf})
+			_, err := wire.EncodeVersion(s.version, buf, job.path, job.pn, job.body)
+			if err == nil {
+				err = s.io.Send(s.ctx, contract.Packet{Path: job.path, Bytes: buf})
+			}
+			if bp != nil {
+				pktBufPool.Put(bp)
+			}
 			select {
-			case s.sendDone <- err:
+			case s.sendDone <- sendResult{rec: job.rec, err: err}:
 			case <-s.ctx.Done():
 				return
 			}
@@ -520,6 +590,16 @@ func (s *session) dispatchSend(job sendJob) {
 		s.failConnection(wire.ErrMalformed, wire.CloseProtocolError)
 		return
 	}
+	if s.m2 != nil && s.m2.enc.staged != nil {
+		parity, e := s.m2.enc.Commit()
+		if e != nil {
+			s.failConnection(e, wire.CloseProtocolError)
+			return
+		}
+		if len(parity) > 0 {
+			s.m2.parity = append(s.m2.parity, parity...)
+		}
+	}
 	job.op.lastPN = pn
 	job.op.queued = false
 	rec := &sendRecord{
@@ -527,6 +607,7 @@ func (s *session) dispatchSend(job sendJob) {
 		sendSeq:   s.nextSendSeq,
 		op:        job.op,
 		size:      job.size,
+		writing:   true,
 		ccTracked: job.op.kind != opACK,
 		retrans:   job.op.retries > 0,
 	}
@@ -551,13 +632,42 @@ func (s *session) dispatchSend(job sendJob) {
 	s.evictRecords()
 	job.op.pending = rec
 	job.op.sentOnce = true
-	s.sending = true
+	job.rec = rec
+	s.inFlightWrites++
 	s.pendingSend = rec
+	// In M2 pipelined mode, account inflight and CC on dispatch so
+	// back-to-back burst sends immediately see updated cwnd and pacing.
+	if s.m2 != nil && rec.ccTracked {
+		now := s.clock.Now()
+		rec.at = now
+		rec.inflight = true
+		if rec.route != nil {
+			rec.route.outstanding++
+		}
+		s.inflight++
+		s.inflightBytes += rec.size
+		if s.quality != nil {
+			s.quality.onSend(rec, now)
+		}
+		if s.observe != nil {
+			s.observe.onSend(rec)
+		}
+		rec.controller(s).OnSent(contract.Sent{
+			Path:          rec.path,
+			PN:            rec.pn,
+			Size:          rec.size,
+			At:            now,
+			InflightAfter: s.inflight,
+			Control:       rec.isControl(),
+		})
+	}
 	select {
 	case s.sendCh <- job:
 	case <-s.ctx.Done():
-		// The reader can cancel the session before the idle writer accepts
+		// The reader can cancel the session before the writer accepts
 		// this job. Let run shut down and release all reservations.
+		rec.writing = false
+		s.inFlightWrites--
 		s.closed = true
 		s.closeErr = context.Cause(s.ctx)
 	}
@@ -586,14 +696,14 @@ func (s *session) evictRecords() {
 		// late ACKs for evicted mappings are ignored.
 		idx := -1
 		for i, rec := range s.recordList {
-			if rec != s.pendingSend && rec != nil && rec.lost {
+			if rec != nil && !rec.writing && rec.lost {
 				idx = i
 				break
 			}
 		}
 		if idx < 0 {
 			for i, rec := range s.recordList {
-				if rec != s.pendingSend && rec != nil && rec.acked {
+				if rec != nil && !rec.writing && rec.acked {
 					idx = i
 					break
 				}
@@ -601,7 +711,7 @@ func (s *session) evictRecords() {
 		}
 		if idx < 0 {
 			for i, rec := range s.recordList {
-				if rec != s.pendingSend && rec != nil && rec.settled {
+				if rec != nil && !rec.writing && rec.settled {
 					idx = i
 					break
 				}
@@ -609,7 +719,7 @@ func (s *session) evictRecords() {
 		}
 		if idx < 0 {
 			for i, rec := range s.recordList {
-				if rec != s.pendingSend && rec != nil {
+				if rec != nil && !rec.writing {
 					idx = i
 					break
 				}
@@ -620,6 +730,9 @@ func (s *session) evictRecords() {
 		}
 		rec := s.recordList[idx]
 		s.recordList = append(s.recordList[:idx], s.recordList[idx+1:]...)
+		if idx < s.firstActiveRec {
+			s.firstActiveRec--
+		}
 		delete(s.sendRecords, rec.pn)
 		if rec.inflight {
 			s.removeInflight(rec)
@@ -651,27 +764,34 @@ func (s *session) evictRecords() {
 	}
 }
 
-func (s *session) onSendResult(err error) {
-	rec := s.pendingSend
-	s.pendingSend = nil
+func (s *session) onSendResult(res sendResult) {
+	if s.inFlightWrites > 0 {
+		s.inFlightWrites--
+	}
+	rec := res.rec
 	if rec == nil {
 		return
 	}
+	rec.writing = false
+	if s.pendingSend == rec {
+		s.pendingSend = nil
+	}
+	err := res.err
 	now := s.clock.Now()
 	if err != nil {
-		if s.m2 != nil {
-			s.m2.enc.Cancel()
-			if rec.op.kind == opStream && rec.op.retries == 0 {
-				rec.op.sentOnce = false
-			}
-		} // Temporary write failure: undo only this send attempt. The op
+		// Temporary write failure: undo only this send attempt. The op
 		// keeps its data and budget; rescheduling does not re-charge or
 		// consume a retry. No inflight record is created; the PN is not
 		// reused.
+		if rec.inflight {
+			s.removeInflight(rec)
+		}
 		delete(s.sendRecords, rec.pn)
 		delete(s.earlyACKs, rec.pn)
 		s.removeRecord(rec)
-		rec.op.pending = nil
+		if rec.op.pending == rec {
+			rec.op.pending = nil
+		}
 		if rec.op.transient {
 			rec.op.done = true
 		}
@@ -694,15 +814,6 @@ func (s *session) onSendResult(err error) {
 		}
 		return
 	}
-	if s.m2 != nil && s.m2.enc.staged != nil {
-		parity, e := s.m2.enc.Commit()
-		if e != nil {
-			s.failConnection(e, wire.CloseProtocolError)
-			return
-		}
-		s.m2.parity = parity
-	}
-	rec.at = now
 	if !rec.ccTracked {
 		// ACK frames are neither acknowledged nor counted in CC/records.
 		rec.settled = true
@@ -712,6 +823,15 @@ func (s *session) onSendResult(err error) {
 		rec.op.done = true
 		return
 	}
+	// M2 already accounted inflight/CC in dispatchSend; refresh rec.at to
+	// actual wire-send completion so RTT/RTO excludes local sendCh queuing.
+	if s.m2 != nil {
+		if rec.inflight && !rec.acked && !rec.lost {
+			rec.at = now
+		}
+		return
+	}
+	rec.at = now
 	rec.inflight = true
 	if rec.route != nil {
 		rec.route.outstanding++
@@ -744,11 +864,35 @@ func (rec *sendRecord) isControl() bool {
 }
 
 func (s *session) removeRecord(rec *sendRecord) {
+	// Fast path: recordList is sorted by PN.
+	i := sort.Search(len(s.recordList), func(k int) bool {
+		return s.recordList[k].pn >= rec.pn
+	})
+	if i < len(s.recordList) && s.recordList[i] == rec {
+		s.recordList = append(s.recordList[:i], s.recordList[i+1:]...)
+		if i < s.firstActiveRec {
+			s.firstActiveRec--
+		}
+		return
+	}
 	for i, r := range s.recordList {
 		if r == rec {
 			s.recordList = append(s.recordList[:i], s.recordList[i+1:]...)
+			if i < s.firstActiveRec {
+				s.firstActiveRec--
+			}
 			return
 		}
+	}
+}
+
+func (s *session) advanceFirstActiveRec() {
+	for s.firstActiveRec < len(s.recordList) {
+		rec := s.recordList[s.firstActiveRec]
+		if rec.writing || (rec.inflight && !rec.lost && !rec.settled) {
+			return
+		}
+		s.firstActiveRec++
 	}
 }
 
@@ -818,8 +962,11 @@ func (s *session) shutdown(cause error) {
 		s.pendingAccept = nil
 	}
 	s.ackQ = nil
+	s.ackPending = nil
+	s.ackLastRecvPN = nil
 	s.sendRecords = nil
 	s.recordList = nil
+	s.firstActiveRec = 0
 	s.earlyACKs = nil
 	s.inflight = 0
 	s.inflightBytes = 0
@@ -1237,14 +1384,27 @@ func (s *session) handleFrame(ev recvEvent) {
 	}
 	if s.pnReceived(frame.PN) {
 		s.statDupFrames.Add(1)
-		// Duplicate non-ACK: re-acknowledge without reprocessing.
+		// Duplicate non-ACK: re-acknowledge immediately without reprocessing.
 		s.queueACK(frame.PN, frame.Path)
 		return
 	}
 	if s.processFrame(frame, ev.data) {
 		s.markReceived(frame.PN)
 		s.lastPeerProgress = now
-		s.queueACK(frame.PN, frame.Path)
+		if s.m2 != nil && isCoalesceableFrame(frame.Body) {
+			s.queueACKDelayed(frame.PN, frame.Path, now)
+		} else {
+			s.queueACK(frame.PN, frame.Path)
+		}
+	}
+}
+
+func isCoalesceableFrame(body wire.Body) bool {
+	switch body.(type) {
+	case *wire.StreamBody, *wire.DatagramBody, *wire.Member:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -1294,6 +1454,22 @@ func (s *session) queueACK(pn uint64, path uint16) {
 		if p := s.m2.routes[path]; p != nil {
 			p.recordRecv(pn)
 		}
+		if s.ackLastRecvPN == nil {
+			s.ackLastRecvPN = make(map[uint16]uint64)
+		}
+		if pn > s.ackLastRecvPN[path] {
+			s.ackLastRecvPN[path] = pn
+		}
+		// Any delayed ACK for this path is superseded by this immediate ACK.
+		for i := range s.ackPending {
+			if s.ackPending[i].path == path {
+				if s.ackPending[i].pn > pn {
+					pn = s.ackPending[i].pn
+				}
+				s.ackPending = append(s.ackPending[:i], s.ackPending[i+1:]...)
+				break
+			}
+		}
 		for i := range s.ackQ {
 			if s.ackQ[i].path == path {
 				if pn > s.ackQ[i].pn {
@@ -1309,6 +1485,102 @@ func (s *session) queueACK(pn uint64, path uint16) {
 		return
 	}
 	s.ackQ = append(s.ackQ, ackTarget{pn, path})
+}
+
+func (s *session) queueACKDelayed(pn uint64, path uint16, now time.Time) {
+	hasGap := false
+	if s.m2 != nil {
+		if p := s.m2.routes[path]; p != nil {
+			p.recordRecv(pn)
+			hasGap = p.hasGap()
+		}
+	}
+	if s.ackLastRecvPN == nil {
+		s.ackLastRecvPN = make(map[uint16]uint64)
+	}
+	prev := s.ackLastRecvPN[path]
+	if pn > prev {
+		s.ackLastRecvPN[path] = pn
+	}
+	// Immediately ACK the first packet on a path or any out-of-order / gap
+	// arrival so fast-loss detection and initial RTT sampling stay crisp.
+	if prev == 0 || pn != prev+1 || hasGap {
+		s.queueACK(pn, path)
+		return
+	}
+	// If an ACK for this path is already queued, fold pn into it.
+	for i := range s.ackQ {
+		if s.ackQ[i].path == path {
+			if pn > s.ackQ[i].pn {
+				s.ackQ[i].pn = pn
+			}
+			return
+		}
+	}
+	for i := range s.ackPending {
+		if s.ackPending[i].path == path {
+			if pn > s.ackPending[i].pn {
+				s.ackPending[i].pn = pn
+			}
+			s.ackPending[i].count++
+			if s.ackPending[i].count >= ackCoalesceThreshold {
+				targetPN := s.ackPending[i].pn
+				s.ackPending = append(s.ackPending[:i], s.ackPending[i+1:]...)
+				s.enqueueACKTarget(targetPN, path)
+			}
+			return
+		}
+	}
+	s.ackPending = append(s.ackPending, ackPendingEntry{
+		path:  path,
+		pn:    pn,
+		count: 1,
+		dueAt: now.Add(ackCoalesceDelay),
+	})
+}
+
+func (s *session) enqueueACKTarget(pn uint64, path uint16) {
+	for i := range s.ackQ {
+		if s.ackQ[i].path == path {
+			if pn > s.ackQ[i].pn {
+				s.ackQ[i].pn = pn
+			}
+			return
+		}
+	}
+	if len(s.ackQ) >= maxACKQueue {
+		return
+	}
+	s.ackQ = append(s.ackQ, ackTarget{pn, path})
+}
+
+func (s *session) flushPendingACKs(now time.Time, force bool) {
+	if len(s.ackPending) == 0 {
+		return
+	}
+	n := 0
+	for _, entry := range s.ackPending {
+		if force || !now.Before(entry.dueAt) {
+			s.enqueueACKTarget(entry.pn, entry.path)
+			continue
+		}
+		s.ackPending[n] = entry
+		n++
+	}
+	s.ackPending = s.ackPending[:n]
+}
+
+func (s *session) nextACKAt() (time.Time, bool) {
+	if len(s.ackPending) == 0 {
+		return time.Time{}, false
+	}
+	best := s.ackPending[0].dueAt
+	for i := 1; i < len(s.ackPending); i++ {
+		if s.ackPending[i].dueAt.Before(best) {
+			best = s.ackPending[i].dueAt
+		}
+	}
+	return best, true
 }
 
 // processFrame handles one fresh non-ACK frame. It returns whether the PN
@@ -1576,20 +1848,26 @@ func (s *session) handleACK(body *wire.ACKBody, now time.Time) {
 		}
 	}
 	for _, r := range body.Ranges {
-		// Match against local send records (never iterate the peer's
-		// declared integer span).
-		for i := 0; i < len(s.recordList); i++ {
+		// Match against local send records via binary search on sorted PN
+		// (never iterate the peer's declared integer span).
+		startIdx := sort.Search(len(s.recordList), func(i int) bool {
+			return s.recordList[i].pn >= r.Lo
+		})
+		for i := startIdx; i < len(s.recordList); i++ {
 			rec := s.recordList[i]
-			if rec.path != body.Path || rec.pn < r.Lo || rec.pn > r.Hi {
+			if rec.pn > r.Hi {
+				break
+			}
+			if rec.path != body.Path {
 				continue
 			}
 			if !rec.inflight && !rec.settled {
-				if rec.ccTracked && rec != s.pendingSend {
-					// Already settled into a send? Only pendingSend may
-					// have an ACK before its Send returns.
+				if rec.ccTracked && !rec.writing {
+					// Already settled into a send? Only an in-flight write
+					// may receive an ACK before its Send returns.
 					continue
 				}
-				if rec.ccTracked && rec == s.pendingSend {
+				if rec.ccTracked && rec.writing {
 					if _, exists := s.earlyACKs[rec.pn]; !exists {
 						s.earlyACKs[rec.pn] = now
 						s.statEarlyACKs.Add(1)
@@ -1804,10 +2082,31 @@ func (s *session) maybeReleaseStream(st *stream) {
 // detectLoss marks inflight records lost by the three-later-ACKed rule or
 // the RTO clamp, settles them once, and schedules retransmission.
 func (s *session) detectLoss(now time.Time) {
-	// Records stay in send order. Count newer ACKs once per path instead
-	// of rescanning the entire history for every in-flight record.
-	newer := make(map[uint16]int)
-	for i := len(s.recordList) - 1; i >= 0; i-- {
+	if s.inflight == 0 {
+		return
+	}
+	s.advanceFirstActiveRec()
+	// Single-path fast path: zero heap allocations.
+	if s.m2 == nil || len(s.m2.routes) <= 1 {
+		newer := 0
+		for i := len(s.recordList) - 1; i >= s.firstActiveRec; i-- {
+			rec := s.recordList[i]
+			if rec.acked {
+				newer++
+				continue
+			}
+			if !rec.inflight || rec.lost || rec.settled {
+				continue
+			}
+			if newer >= 3 || (!rec.writing && now.Sub(rec.at) >= s.pathRTO(rec.route)) {
+				s.settleLoss(rec, now)
+			}
+		}
+		return
+	}
+	// Multi-path: count newer ACKs once per path instead of rescanning.
+	newer := make(map[uint16]int, len(s.m2.routes))
+	for i := len(s.recordList) - 1; i >= s.firstActiveRec; i-- {
 		rec := s.recordList[i]
 		if rec.acked {
 			newer[rec.path]++
@@ -1816,7 +2115,7 @@ func (s *session) detectLoss(now time.Time) {
 		if !rec.inflight || rec.lost || rec.settled {
 			continue
 		}
-		if newer[rec.path] >= 3 || now.Sub(rec.at) >= s.pathRTO(rec.route) {
+		if newer[rec.path] >= 3 || (!rec.writing && now.Sub(rec.at) >= s.pathRTO(rec.route)) {
 			s.settleLoss(rec, now)
 		}
 	}

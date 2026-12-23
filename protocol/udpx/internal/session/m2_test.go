@@ -379,7 +379,12 @@ func TestM2RecentACK(t *testing.T) {
 	for n := uint64(20); n < 30; n++ {
 		p.ackRanges(n)
 	}
-	require.Equal(t, []wire.Range{{Lo: 23, Hi: 30}}, p.ackRanges(30))
+	require.Equal(t, []wire.Range{{Lo: 20, Hi: 30}, {Lo: 6, Hi: 9}, {Lo: 3, Hi: 4}}, p.ackRanges(30))
+	// Bounded by wire.MaxACKRanges non-adjacent intervals.
+	for i := uint64(0); i < uint64(wire.MaxACKRanges)+10; i++ {
+		p.recordRecv(100 + i*2)
+	}
+	require.Len(t, p.ackRanges(1000), wire.MaxACKRanges)
 }
 func TestM2LossWithStaleRTT(t *testing.T) {
 	c := newCubic()

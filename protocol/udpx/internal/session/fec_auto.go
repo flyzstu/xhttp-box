@@ -69,7 +69,7 @@ func (s *session) switchFECTierInternal(tier fecTier) bool {
 	if m == nil {
 		return false
 	}
-	if s.sending || len(m.parity) > 0 || m.enc.staged != nil {
+	if s.hasPendingWrites() || len(m.parity) > 0 || m.enc.staged != nil {
 		return false
 	}
 	if s.fecTier() == tier {

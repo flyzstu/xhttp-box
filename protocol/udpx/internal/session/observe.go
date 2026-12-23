@@ -330,7 +330,7 @@ func (s *session) blockCauseAt() blockCause {
 	if s.closed || s.shutdownDone {
 		return blockUnblocked
 	}
-	if s.sending {
+	if s.writeBusy() {
 		return blockWriter
 	}
 	now := s.clock.Now()
