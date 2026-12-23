@@ -478,6 +478,11 @@ func (r *sendRecord) rtt(s *session) time.Duration {
 	return s.srtt
 }
 
+const (
+	maxRecentACKRanges = 16
+	maxRecentACKSpan   = 64
+)
+
 func (p *route) recordRecv(pn uint64) {
 	if pn == 0 {
 		return
@@ -487,6 +492,7 @@ func (p *route) recordRecv(pn uint64) {
 	if len(rs) > 0 {
 		if pn == rs[0].Hi+1 {
 			rs[0].Hi = pn
+			p.trimRecent()
 			return
 		}
 		if pn >= rs[0].Lo && pn <= rs[0].Hi {
@@ -496,10 +502,8 @@ func (p *route) recordRecv(pn uint64) {
 			rs = append(rs, wire.Range{})
 			copy(rs[1:], rs)
 			rs[0] = wire.Range{Lo: pn, Hi: pn}
-			if len(rs) > wire.MaxACKRanges {
-				rs = rs[:wire.MaxACKRanges]
-			}
 			p.recent = rs
+			p.trimRecent()
 			return
 		}
 	} else {
@@ -529,9 +533,37 @@ func (p *route) recordRecv(pn uint64) {
 		rs = append(rs, wire.Range{})
 		copy(rs[i+1:], rs[i:])
 		rs[i] = wire.Range{Lo: pn, Hi: pn}
-		if len(rs) > wire.MaxACKRanges {
-			rs = rs[:wire.MaxACKRanges]
+	}
+	p.recent = rs
+	p.trimRecent()
+}
+
+// trimRecent bounds ACK ranges to at most maxRecentACKRanges intervals within
+// maxRecentACKSpan PNs of the highest received PN so ACK frames stay tiny and
+// handleACK only inspects recent send records.
+func (p *route) trimRecent() {
+	rs := p.recent
+	if len(rs) == 0 {
+		return
+	}
+	if len(rs) > maxRecentACKRanges {
+		rs = rs[:maxRecentACKRanges]
+	}
+	hi := rs[0].Hi
+	if hi > maxRecentACKSpan {
+		floor := hi - maxRecentACKSpan + 1
+		keep := 0
+		for _, r := range rs {
+			if r.Hi < floor {
+				break
+			}
+			if r.Lo < floor {
+				r.Lo = floor
+			}
+			rs[keep] = r
+			keep++
 		}
+		rs = rs[:keep]
 	}
 	p.recent = rs
 }

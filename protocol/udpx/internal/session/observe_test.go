@@ -105,7 +105,7 @@ func TestObserveSnapshotCoverage(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, payload, e.readN(t, ss, len(payload)))
 		e.pump(t, "retransmit", func() bool {
-			return e.client.Stats().Retransmits > 0
+			return e.client.Stats().Retransmits > 0 && e.client.Observe().Send.RetransSends > 0
 		}, time.Millisecond, 2000)
 
 		obs := e.client.Observe()

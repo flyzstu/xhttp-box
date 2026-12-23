@@ -71,7 +71,7 @@ func TestM2PipelinedThroughputAndIntegrity(t *testing.T) {
 			env.pump(t, "drain inflight", func() bool {
 				return c.Stats().Inflight == 0
 			}, time.Millisecond, 2000)
-			require.Equal(t, initialCredit, uint64(4*1024*1024))
+			require.Equal(t, initialCredit, uint64(1024*1024))
 		})
 	}
 }

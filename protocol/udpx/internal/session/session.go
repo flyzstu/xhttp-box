@@ -30,10 +30,10 @@ const (
 	datagramBudget        = wire.MaxDatagramSize
 	maxStreamChunk        = wire.MaxStreamData
 
-	initialCredit    uint64 = 4 * 1024 * 1024
-	creditStep       uint64 = 1024 * 1024
-	maxStreamRecv           = 4 * 1024 * 1024 // per stream, ordered + reordered
-	maxConnRecv             = 32 * 1024 * 1024
+	initialCredit    uint64 = 1048576
+	creditStep       uint64 = 262144
+	maxStreamRecv           = 1024 * 1024 // per stream, ordered + reordered
+	maxConnRecv             = 16 * 1024 * 1024
 	maxRecvPNs              = 4096
 	maxInflight             = 4096
 	maxSendRecords          = 16384 // current + historical per path
@@ -41,10 +41,10 @@ const (
 	maxACKQueue             = 64
 	maxControlStreak        = 4
 
-	sendPipelineDepth    = 64
-	maxSendBurst         = 16
+	sendPipelineDepth    = 1
+	maxSendBurst         = 1
 	maxRecvBatch         = 16
-	ackCoalesceThreshold = 4
+	ackCoalesceThreshold = 2
 	ackCoalesceDelay     = 3 * time.Millisecond
 
 	maxActiveStreams = 64
@@ -393,8 +393,8 @@ func start(client bool, io contract.PacketIO, clock contract.Clock, m2 bool) *se
 		cc:               newFixedWindowCC(clock),
 		reqQ:             make(chan *request),
 		recvQ:            make(chan recvEvent, 256),
-		sendCh:           make(chan sendJob, sendPipelineDepth),
-		sendDone:         make(chan sendResult, sendPipelineDepth),
+		sendCh:           make(chan sendJob),
+		sendDone:         make(chan sendResult, 1),
 		ctx:              ctx,
 		cancel:           cancel,
 		done:             make(chan struct{}),
@@ -635,32 +635,6 @@ func (s *session) dispatchSend(job sendJob) {
 	job.rec = rec
 	s.inFlightWrites++
 	s.pendingSend = rec
-	// In M2 pipelined mode, account inflight and CC on dispatch so
-	// back-to-back burst sends immediately see updated cwnd and pacing.
-	if s.m2 != nil && rec.ccTracked {
-		now := s.clock.Now()
-		rec.at = now
-		rec.inflight = true
-		if rec.route != nil {
-			rec.route.outstanding++
-		}
-		s.inflight++
-		s.inflightBytes += rec.size
-		if s.quality != nil {
-			s.quality.onSend(rec, now)
-		}
-		if s.observe != nil {
-			s.observe.onSend(rec)
-		}
-		rec.controller(s).OnSent(contract.Sent{
-			Path:          rec.path,
-			PN:            rec.pn,
-			Size:          rec.size,
-			At:            now,
-			InflightAfter: s.inflight,
-			Control:       rec.isControl(),
-		})
-	}
 	select {
 	case s.sendCh <- job:
 	case <-s.ctx.Done():
@@ -821,14 +795,6 @@ func (s *session) onSendResult(res sendResult) {
 		delete(s.sendRecords, rec.pn)
 		s.removeRecord(rec)
 		rec.op.done = true
-		return
-	}
-	// M2 already accounted inflight/CC in dispatchSend; refresh rec.at to
-	// actual wire-send completion so RTT/RTO excludes local sendCh queuing.
-	if s.m2 != nil {
-		if rec.inflight && !rec.acked && !rec.lost {
-			rec.at = now
-		}
 		return
 	}
 	rec.at = now
