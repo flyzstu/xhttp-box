@@ -110,7 +110,7 @@ func TestQualityDoesNotAlterSends(t *testing.T) {
 	// accounting the selected routes, PN state and timer plan must match.
 	clock := link.NewManualClock(testTime())
 	mk := func() *session {
-		s := newStateSession(clock, 3, strategyRoundRobin)
+		s := newStateSession(clock, 3)
 		s.lastPeerProgress = clock.Now()
 		s.cc = s.m2.routes[0].cc
 		return s
@@ -127,8 +127,8 @@ func TestQualityDoesNotAlterSends(t *testing.T) {
 			ackAt := now.Add(20 * time.Millisecond)
 			qual.quality.onAck(rec, 20*time.Millisecond, ackAt)
 		}
-		okB, rB, wB := base.allowSend(now, datagramBudget, classData)
-		okQ, rQ, wQ := qual.allowSend(now, datagramBudget, classData)
+		okB, rB, wB := base.allowSend(now, datagramBudget)
+		okQ, rQ, wQ := qual.allowSend(now, datagramBudget)
 		require.Equal(t, okB, okQ)
 		require.Equal(t, wB, wQ)
 		if okB {

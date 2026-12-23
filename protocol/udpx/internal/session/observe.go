@@ -307,16 +307,20 @@ func (s *session) composeObserve(doFlush bool) ObserveSnapshot {
 }
 
 func (s *session) observeConfig() ObserveConfig {
-	cfg := ObserveConfig{FECPolicy: "fixed", FECTier: s.fecTier().String()}
-	if s.fecPolicy == fecPolicyAuto {
-		cfg.FECPolicy = "auto"
-	}
-	if s.m2 != nil {
-		if s.m2.strategy == strategyAdaptive {
-			cfg.PathStrategy = "adaptive"
-		} else {
-			cfg.PathStrategy = "round_robin"
+	tier := "off"
+	if s.m2 != nil && s.m2.enc.k > 0 {
+		switch {
+		case s.m2.enc.k == 8 && s.m2.enc.r == 1:
+			tier = "8x1"
+		case s.m2.enc.k == 6 && s.m2.enc.r == 2:
+			tier = "6x2"
+		default:
+			tier = "custom"
 		}
+	}
+	cfg := ObserveConfig{FECPolicy: "fixed", FECTier: tier}
+	if s.m2 != nil {
+		cfg.PathStrategy = "round_robin"
 	}
 	return cfg
 }
@@ -372,17 +376,6 @@ func (s *session) hasCreditBlockedWork() bool {
 		}
 	}
 	return false
-}
-
-func (t fecTier) String() string {
-	switch t {
-	case fecTier8x1:
-		return "8x1"
-	case fecTier6x2:
-		return "6x2"
-	default:
-		return "off"
-	}
 }
 
 // ObserveJSONLCounters are the counters a JSONL record carries; zero

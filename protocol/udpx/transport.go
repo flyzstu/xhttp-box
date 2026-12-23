@@ -73,42 +73,25 @@ func validateSecurity(o Security) error {
 	switch o.CC {
 	case "", "cubic", "bbr", "bbr_quiche", "brutal":
 	default:
-		return E.New("udpx: invalid cc ", o.CC, ` (expected "cubic", "bbr", "bbr_quiche", or "brutal")`)
+		return E.New("udpx: invalid cc ", o.CC, ` (expected "bbr_quiche" or "brutal")`)
 	}
 	switch o.PathStrategy {
-	case "", "round_robin", "adaptive":
+	case "", "round_robin":
 	default:
-		return E.New("udpx: invalid path_strategy ", o.PathStrategy, " (expected \"round_robin\" or \"adaptive\")")
+		return E.New("udpx: invalid path_strategy ", o.PathStrategy, ` (expected "round_robin")`)
 	}
 	switch o.FECPolicy {
 	case "", "fixed":
-	case "auto":
-		if !o.FEC {
-			return E.New("udpx: fec_policy \"auto\" requires fec enabled")
-		}
 	default:
-		return E.New("udpx: invalid fec_policy ", o.FECPolicy, " (expected \"fixed\" or \"auto\")")
+		return E.New("udpx: invalid fec_policy ", o.FECPolicy, ` (expected "fixed")`)
 	}
-	if o.PathExplore && o.PathStrategy != "adaptive" {
-		return E.New("udpx: path_explore requires path_strategy \"adaptive\"")
+	if o.PathExplore {
+		return E.New("udpx: path_explore is not supported")
 	}
 	return nil
 }
 
-func configureSession(tr session.Experiment, o Security) error {
-	if err := tr.SetPathStrategy(o.PathStrategy); err != nil {
-		return err
-	}
-	if o.FECPolicy != "" {
-		if err := tr.SetFECPolicy(o.FECPolicy); err != nil {
-			return err
-		}
-	}
-	if o.PathExplore {
-		if err := tr.SetPathExplore(true); err != nil {
-			return err
-		}
-	}
+func configureSession(_ session.Experiment, _ Security) error {
 	return nil
 }
 

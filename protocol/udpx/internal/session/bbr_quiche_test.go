@@ -235,6 +235,47 @@ func (d *dropControlOnceIO) Send(ctx context.Context, pkt contract.Packet) error
 
 // Control-frame losses are reported as control feedback: they release
 // accounting and are ignored by bandwidth sampling on the receiving CC.
+type feedbackSpy struct {
+	mu     sync.Mutex
+	acks   []contract.Feedback
+	losses []contract.Feedback
+}
+
+func (s *feedbackSpy) Allow(time.Time, int, int) (bool, time.Duration) { return true, 0 }
+func (s *feedbackSpy) OnSent(contract.Sent)                            {}
+func (s *feedbackSpy) OnAck(f contract.Feedback) {
+	s.mu.Lock()
+	s.acks = append(s.acks, f)
+	s.mu.Unlock()
+}
+func (s *feedbackSpy) OnLoss(f contract.Feedback) {
+	s.mu.Lock()
+	s.losses = append(s.losses, f)
+	s.mu.Unlock()
+}
+func (s *feedbackSpy) hasLoss(match func(contract.Feedback) bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, f := range s.losses {
+		if match(f) {
+			return true
+		}
+	}
+	return false
+}
+func (s *feedbackSpy) WindowBytes() int                   { return 1 << 20 }
+func (s *feedbackSpy) RateBytesPerSecond() (uint64, bool) { return 1 << 20, true }
+func (s *feedbackSpy) hasAck(match func(contract.Feedback) bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, f := range s.acks {
+		if match(f) {
+			return true
+		}
+	}
+	return false
+}
+
 func TestSessionMarksControlFrameLoss(t *testing.T) {
 	clock := link.NewManualClock(testTime())
 	a, b := link.NewMockPair(clock, 0)

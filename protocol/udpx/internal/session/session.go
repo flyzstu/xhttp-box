@@ -163,7 +163,6 @@ type sendJob struct {
 	body  wire.Body
 	size  int
 	pn    uint64 // allocated by the loop before the write
-	probe bool
 }
 
 type sendResult struct {
@@ -269,9 +268,6 @@ type session struct {
 	quality         *qualityTracker
 	qualityExplicit bool
 	observe         *observeState
-	decisionAt      time.Time
-	fecPolicy       fecPolicy
-	fecAuto         *fecAutoState
 	sendRecords     map[uint64]*sendRecord
 	recordList      []*sendRecord // insertion order for eviction
 	firstActiveRec  int           // lowest recordList index that may still be inflight/writing
@@ -356,7 +352,6 @@ const (
 	timerPing
 	timerClose
 	timerDatagram
-	timerQuality
 )
 
 type openState struct {
@@ -611,7 +606,6 @@ func (s *session) dispatchSend(job sendJob) {
 		ccTracked: job.op.kind != opACK,
 		retrans:   job.op.retries > 0,
 	}
-	rec.probe = job.probe
 	if m, ok := job.body.(*wire.Member); ok && m.Index >= m.K {
 		rec.fecParity = true
 	}
@@ -723,7 +717,6 @@ func (s *session) evictRecords() {
 			if s.quality != nil {
 				s.quality.onEvict(rec, s.clock.Now())
 			}
-			s.adaptiveLoss(rec, s.clock.Now())
 			if rec.op != nil && !rec.op.done && !rec.op.transient && !rec.op.superseded {
 				o := rec.op
 				if o.retries >= maxRetries {
@@ -1895,7 +1888,6 @@ func (s *session) settleAck(rec *sendRecord, now time.Time) {
 	if s.quality != nil {
 		s.quality.onAck(rec, rtt, now)
 	}
-	s.adaptiveAck(rec, rtt, now)
 	o := rec.op
 	// Only an ACK matching an inflight record or an unfinished, non-
 	// transient operation counts as valid peer progress.
@@ -2098,7 +2090,6 @@ func (s *session) settleLoss(rec *sendRecord, now time.Time) {
 	if s.observe != nil && now.Sub(rec.at) < s.pathRTO(rec.route) {
 		s.observe.onFastLoss(rec.path)
 	}
-	s.adaptiveLoss(rec, now)
 	if rec.ccTracked {
 		rec.controller(s).OnLoss(contract.Feedback{
 			Packet:  contract.Sent{Path: rec.path, PN: rec.pn, Size: rec.size, At: rec.at, InflightAfter: s.inflight, Control: rec.isControl()},

@@ -31,22 +31,7 @@ type route struct {
 	removeAt       time.Time
 	down           bool
 	retryAt        time.Time
-	adaptive       routeAdaptive
 }
-
-type pathStrategy uint8
-
-const (
-	strategyRoundRobin pathStrategy = iota
-	strategyAdaptive
-)
-
-type fecPolicy uint8
-
-const (
-	fecPolicyFixed fecPolicy = iota
-	fecPolicyAuto
-)
 
 func newRoute(id uint16) *route {
 	return newRouteWithCC(id, "")
@@ -58,14 +43,11 @@ func newRouteWithCC(id uint16, ccName string) *route {
 
 func newCongestionControl(name string) contract.CongestionControl {
 	switch name {
-	case "bbr":
-		return newBBR()
-	case "bbr_quiche":
-		return newBBRQuiche()
 	case "brutal":
 		return newBrutal()
 	default:
-		return newCubic()
+		// Default and legacy ("", "bbr_quiche", "bbr", "cubic") all use QUICHE BBR.
+		return newBBRQuiche()
 	}
 }
 
@@ -81,11 +63,6 @@ type experiment struct {
 	recovered         uint64
 	enc               encoder
 	parity            []contract.Shard
-	strategy          pathStrategy
-	explore           bool
-	exploreInit       bool
-	exploreCandidate  *route
-	exploreCooldown   time.Time
 }
 type Experiment interface {
 	contract.Transport
@@ -96,70 +73,6 @@ type Experiment interface {
 	SetZeroRTTOpen(enabled bool) error
 	SetQuality(enabled bool) error
 	QualityReport() QualityReport
-	SetPathStrategy(name string) error
-	SetPathExplore(enabled bool) error
-	SetFECPolicy(name string) error
-}
-
-// SetPathStrategy selects the outbound multipath scheduling policy. The
-// default round_robin preserves the existing behavior; adaptive is
-// experimental and opt-in.
-func (s *session) SetPathStrategy(name string) error {
-	return s.configure(func() error {
-		switch name {
-		case "", "round_robin":
-			s.m2.strategy = strategyRoundRobin
-			s.m2.explore = false
-			s.m2.exploreCandidate = nil
-		case "adaptive":
-			s.m2.strategy = strategyAdaptive
-		default:
-			return wire.ErrMalformed
-		}
-		s.activateAdaptive()
-		return nil
-	})
-}
-
-// SetPathExplore enables the independent candidate-path experiment. It only
-// applies to established stripes (no wire extension) and is disabled
-// automatically when fewer than four paths are available.
-func (s *session) SetPathExplore(enabled bool) error {
-	return s.configure(func() error {
-		if !enabled {
-			s.clearExplore()
-			s.m2.explore = false
-			return nil
-		}
-		if s.m2.strategy != strategyAdaptive {
-			return wire.ErrMalformed
-		}
-		s.m2.explore = true
-		s.activateAdaptive()
-		return nil
-	})
-}
-
-// SetFECPolicy selects fixed (default) or adaptive FEC tier selection.
-func (s *session) SetFECPolicy(name string) error {
-	return s.configure(func() error {
-		switch name {
-		case "", "fixed":
-			s.fecPolicy = fecPolicyFixed
-			s.fecAuto = nil
-		case "auto":
-			now := s.clock.Now()
-			s.fecPolicy = fecPolicyAuto
-			s.fecAuto = newFECAutoState(now)
-			if s.quality == nil {
-				s.quality = newQualityTracker(now)
-			}
-			s.decisionAt = now.Add(time.Second)
-		default:
-			return wire.ErrMalformed
-		}
-		return nil
-	})
 }
 
 // SetQuality toggles loop-owned quality accounting. It does not alter
@@ -169,7 +82,6 @@ func (s *session) SetQuality(enabled bool) error {
 		if !enabled {
 			s.quality = nil
 			s.qualityExplicit = false
-			s.decisionAt = time.Time{}
 			return nil
 		}
 		if s.quality == nil {
@@ -251,7 +163,6 @@ func (s *session) SetActivePaths(count int) error {
 		m.active = active
 		m.activeRR = 0
 		s.refreshPaths()
-		s.activateAdaptive()
 		return nil
 	})
 }
@@ -289,7 +200,6 @@ func (s *session) refreshPaths() {
 		}
 		if old != 0 {
 			// A replaced connection starts with fresh path samples.
-			p.adaptive = routeAdaptive{}
 			if s.quality != nil {
 				s.quality.resetPath(p.id, st.Generation)
 			}
@@ -482,8 +392,8 @@ func (r *sendRecord) rtt(s *session) time.Duration {
 }
 
 const (
-	maxRecentACKRanges = 16
-	maxRecentACKSpan   = 64
+	maxRecentACKRanges = wire.MaxACKRanges
+	maxRecentACKSpan   = 128
 )
 
 func (p *route) recordRecv(pn uint64) {

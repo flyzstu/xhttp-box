@@ -97,9 +97,6 @@ type sendRecord struct {
 	qEarly          bool
 	retrans         bool
 	fecParity       bool
-	probe           bool
-	probeSettled    bool
-	adaptiveSettled bool
 }
 
 // fixedWindowCC is the M1 baseline congestion control: a fixed 10×1200B

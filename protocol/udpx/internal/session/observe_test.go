@@ -12,6 +12,7 @@ import (
 
 	"github.com/sagernet/sing-box/protocol/udpx/internal/contract"
 	"github.com/sagernet/sing-box/protocol/udpx/internal/link"
+	"github.com/sagernet/sing-box/protocol/udpx/internal/wire"
 	"github.com/stretchr/testify/require"
 )
 
@@ -100,7 +101,7 @@ func TestObserveSnapshotCoverage(t *testing.T) {
 		e.pair.SetScript(func(dir, seq int) link.ScriptEvent {
 			return link.ScriptEvent{Drop: dir == 0 && seq > 6 && seq <= 8}
 		})
-		payload := pattern(1137 * 8)
+		payload := pattern(1137 * 12)
 		_, err := cs.Write(payload)
 		require.NoError(t, err)
 		require.Equal(t, payload, e.readN(t, ss, len(payload)))
@@ -208,10 +209,35 @@ func TestObserveResetAndIdempotentFlush(t *testing.T) {
 // TestObserveDoesNotAlterSends mirrors TestQualityDoesNotAlterSends: the
 // observe state samples alongside protocol decisions, and the decisions
 // themselves must be byte-for-byte identical with observation on.
+func newStateSession(clock *link.ManualClock, n int) *session {
+	p0 := newRoute(0)
+	m := &experiment{
+		current: p0,
+		routes:  map[uint16]*route{0: p0},
+		active:  []*route{p0},
+		enc:     encoder{k: 8, r: 1},
+	}
+	m.used[0] = 1
+	for i := 1; i < n; i++ {
+		r := newRoute(uint16(i))
+		m.routes[uint16(i)] = r
+		m.active = append(m.active, r)
+		m.used[uint16(i)/64] |= uint64(1) << (uint16(i) % 64)
+	}
+	return &session{
+		clock:   clock,
+		version: wire.VersionM2,
+		m2:      m,
+		cc:      p0.cc,
+		srtt:    initialSRTT,
+		rttVar:  initialRTTVar,
+	}
+}
+
 func TestObserveDoesNotAlterSends(t *testing.T) {
 	clock := link.NewManualClock(testTime())
 	mk := func() *session {
-		s := newStateSession(clock, 3, strategyRoundRobin)
+		s := newStateSession(clock, 3)
 		s.lastPeerProgress = clock.Now()
 		s.cc = s.m2.routes[0].cc
 		return s
@@ -222,8 +248,8 @@ func TestObserveDoesNotAlterSends(t *testing.T) {
 	now := clock.Now()
 	for i := range 24 {
 		at := now.Add(time.Duration(i) * time.Millisecond)
-		okB, rB, wB := base.allowSend(at, datagramBudget, classData)
-		okO, rO, wO := obs.allowSend(at, datagramBudget, classData)
+		okB, rB, wB := base.allowSend(at, datagramBudget)
+		okO, rO, wO := obs.allowSend(at, datagramBudget)
 		require.Equal(t, okB, okO)
 		require.Equal(t, wB, wO)
 		if okB {
@@ -261,24 +287,24 @@ func TestObserveBlockCauses(t *testing.T) {
 	clock := link.NewManualClock(testTime())
 
 	t.Run("writer", func(t *testing.T) {
-		s := newStateSession(clock, 1, strategyRoundRobin)
+		s := newStateSession(clock, 1)
 		s.sending = true
 		require.Equal(t, blockWriter, s.blockCauseAt())
 	})
 
 	t.Run("closed", func(t *testing.T) {
-		s := newStateSession(clock, 1, strategyRoundRobin)
+		s := newStateSession(clock, 1)
 		s.closed = true
 		require.Equal(t, blockUnblocked, s.blockCauseAt())
 	})
 
 	t.Run("no_data", func(t *testing.T) {
-		s := newStateSession(clock, 1, strategyRoundRobin)
+		s := newStateSession(clock, 1)
 		require.Equal(t, blockNoData, s.blockCauseAt())
 	})
 
 	t.Run("no_path", func(t *testing.T) {
-		s := newStateSession(clock, 1, strategyRoundRobin)
+		s := newStateSession(clock, 1)
 		s.ops = append(s.ops, &op{kind: opMaxData})
 		for _, r := range s.m2.active {
 			r.down = true
@@ -287,7 +313,7 @@ func TestObserveBlockCauses(t *testing.T) {
 	})
 
 	t.Run("stream_credit", func(t *testing.T) {
-		s := newStateSession(clock, 1, strategyRoundRobin)
+		s := newStateSession(clock, 1)
 		st := &stream{s: s, sendLimit: 0}
 		st.sendOps = []*op{{kind: opStream, offset: 10, data: []byte("x")}}
 		s.roundRobin = []*stream{st}
@@ -295,7 +321,7 @@ func TestObserveBlockCauses(t *testing.T) {
 	})
 
 	t.Run("cwnd", func(t *testing.T) {
-		s := newStateSession(clock, 1, strategyRoundRobin)
+		s := newStateSession(clock, 1)
 		s.ops = append(s.ops, &op{kind: opMaxData})
 		stub := &observeStubCC{}
 		s.m2.routes[0].cc = stub
@@ -304,7 +330,7 @@ func TestObserveBlockCauses(t *testing.T) {
 	})
 
 	t.Run("pacing", func(t *testing.T) {
-		s := newStateSession(clock, 1, strategyRoundRobin)
+		s := newStateSession(clock, 1)
 		s.ops = append(s.ops, &op{kind: opMaxData})
 		stub := &observeStubCC{wait: 50 * time.Millisecond}
 		s.m2.routes[0].cc = stub

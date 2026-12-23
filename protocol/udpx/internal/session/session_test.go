@@ -1407,8 +1407,7 @@ func (c *stepClock) NewTimer(time.Duration) contract.Timer { return nil }
 func TestPacingTimerNotLostOnClockAdvance(t *testing.T) {
 	base := time.Unix(1000, 0)
 	clk := &stepClock{now: base, step: 2 * time.Millisecond}
-	cc := newCubic()
-	cc.next = base.Add(time.Millisecond)
+	cc := &fixedWindowCC{clock: clk, windowBytes: 10 * datagramBudget, nextSendAt: base.Add(time.Millisecond)}
 	o := &op{kind: opMaxData, streamID: 1, seq: 1, body: &wire.MaxDataBody{ID: 1, Limit: initialCredit}}
 	s := &session{
 		clock:            clk,
