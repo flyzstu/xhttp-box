@@ -363,6 +363,7 @@ func TestObserveWriterBackpressureCause(t *testing.T) {
 	waitFor(t, "datagrams sent", func() bool {
 		return e.client.Stats().DatagramsSent == 2
 	})
+	yield(400)
 	for range 3 {
 		e.pair.Advance(time.Second)
 		yield(400)

@@ -118,7 +118,7 @@ func (s *session) nextLossAt() (time.Time, bool) {
 }
 
 func (s *session) rto() time.Duration {
-	d := s.srtt + 4*s.rttVar
+	d := s.srtt + max(4*s.rttVar, rtoMinMargin)
 	if d < minRTO {
 		d = minRTO
 	}

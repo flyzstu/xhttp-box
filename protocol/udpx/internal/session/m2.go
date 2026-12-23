@@ -406,11 +406,14 @@ func (s *session) expirePaths() {
 	}
 }
 
+const rtoMinMargin = 25 * time.Millisecond
+
 func (s *session) pathRTO(p *route) time.Duration {
 	if p == nil {
 		return s.rto()
 	}
-	return min(maxRTO, max(minRTO, p.srtt+4*p.variance))
+	margin := max(4*p.variance, rtoMinMargin)
+	return min(maxRTO, max(minRTO, p.srtt+margin+ackCoalesceDelay))
 }
 
 func (s *session) activeID() uint16 {
