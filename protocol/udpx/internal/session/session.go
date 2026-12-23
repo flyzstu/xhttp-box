@@ -97,6 +97,8 @@ const (
 	reqConfigure
 	reqPresetReceive // test helper: seed a stream's receive state via the loop
 	reqQuality
+	reqObserve    // return an ObserveSnapshot through the loop
+	reqObserveSet // enable/disable observation through request.change
 )
 
 // request is one goroutine-to-loop command. The loop replies exactly once
@@ -238,6 +240,7 @@ type session struct {
 	pathCh          <-chan struct{}
 	quality         *qualityTracker
 	qualityExplicit bool
+	observe         *observeState
 	decisionAt      time.Time
 	fecPolicy       fecPolicy
 	fecAuto         *fecAutoState
@@ -718,6 +721,9 @@ func (s *session) onSendResult(err error) {
 	if s.quality != nil {
 		s.quality.onSend(rec, now)
 	}
+	if s.observe != nil {
+		s.observe.onSend(rec)
+	}
 	rec.controller(s).OnSent(contract.Sent{
 		Path:          rec.path,
 		PN:            rec.pn,
@@ -1012,6 +1018,10 @@ func (s *session) handleRequest(req *request) {
 		req.respond(s.snapshotStats())
 	case reqQuality:
 		req.respond(s.snapshotQuality())
+	case reqObserve:
+		req.respond(s.composeObserve(true))
+	case reqObserveSet:
+		req.respond(req.change())
 	case reqPresetReceive:
 		s.presetReceive(req)
 	}
@@ -1819,6 +1829,9 @@ func (s *session) settleLoss(rec *sendRecord, now time.Time) {
 	s.removeInflight(rec)
 	if s.quality != nil && rec.qTracked && !rec.qSettled && now.Sub(rec.at) >= s.pathRTO(rec.route) {
 		s.quality.onTimeout(rec, now)
+	}
+	if s.observe != nil && now.Sub(rec.at) < s.pathRTO(rec.route) {
+		s.observe.onFastLoss(rec.path)
 	}
 	s.adaptiveLoss(rec, now)
 	if rec.ccTracked {

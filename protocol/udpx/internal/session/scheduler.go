@@ -450,9 +450,23 @@ func (s *session) pickDataUnqueued(now time.Time) *sendJob {
 // frames are gated by CC. Control is preferred but yields after 4 packets;
 // data opportunities alternate between DATAGRAM and STREAM.
 func (s *session) schedule() {
+	dispatched := s.schedulePass()
+	if s.observe == nil {
+		return
+	}
+	cause := blockUnblocked
+	if !dispatched {
+		cause = s.blockCauseAt()
+	}
+	s.observe.sample(s.clock.Now(), cause)
+}
+
+// schedulePass runs one scheduler pass and reports whether it dispatched a
+// packet; schedule charges the outcome to the observe state.
+func (s *session) schedulePass() bool {
 	s.pacingAt = time.Time{}
 	if s.sending || s.closed || s.shutdownDone {
-		return
+		return false
 	}
 	s.retryFECRollback()
 	now := s.clock.Now()
@@ -475,18 +489,19 @@ func (s *session) schedule() {
 		}
 		s.statACKsSent.Add(1)
 		s.dispatchSend(sendJob{op: o, body: body, size: wire.EncodedSize(body), path: target.path, route: route})
-		return
+		return true
 	}
 	if s.m2 != nil && len(s.m2.parity) > 0 {
 		if ok, route, wait := s.allowSend(now, wire.ShardSize, classControl); ok {
 			b := (*wire.Member)(&s.m2.parity[0])
 			s.m2.parity = s.m2.parity[1:]
 			s.dispatchSend(sendJob{op: &op{kind: opDatagram, transient: true}, body: b, size: wire.ShardSize, route: route})
+			return true
 		} else if wait > 0 {
 			// Retain the pacing deadline even if clock advances before armTimer.
 			s.pacingAt = now.Add(wait)
 		}
-		return
+		return false
 	}
 	for {
 		s.refillTxQ(now)
@@ -498,7 +513,7 @@ func (s *session) schedule() {
 	hasTx := len(s.txQ) > 0
 	hasUDP := len(s.dgramSendQ) > 0
 	if !hasTx && !hasUDP {
-		return
+		return false
 	}
 	type candidate struct {
 		job   sendJob
@@ -537,7 +552,7 @@ func (s *session) schedule() {
 	for i := range n {
 		c := cands[i]
 		if s.inflight >= maxInflight {
-			return
+			return false
 		}
 		size := c.job.size
 		if s.m2 != nil && s.m2.enc.k != 0 && c.job.op.kind == opStream && !c.job.op.sentOnce {
@@ -571,7 +586,7 @@ func (s *session) schedule() {
 			job.probe = true
 		}
 		s.dispatchSend(job)
-		return
+		return true
 	}
 	if pacingWait > 0 {
 		// Retain the pacing deadline even if clock advances before armTimer.
@@ -580,4 +595,5 @@ func (s *session) schedule() {
 		}
 		s.pacingAt = now.Add(pacingWait)
 	}
+	return false
 }
