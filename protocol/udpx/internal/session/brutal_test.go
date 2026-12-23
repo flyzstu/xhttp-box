@@ -26,15 +26,15 @@ func TestBrutalUnlimited(t *testing.T) {
 }
 
 func TestBrutalPacingRate(t *testing.T) {
-	// 10 Mbps = 1,250,000 B/s
-	b := newBrutal(10)
+	// 9.5 Mbps = 1,187,500 B/s
+	b := newBrutal(9.5)
 	rate, ok := b.RateBytesPerSecond()
-	if !ok || rate != 1_250_000 {
-		t.Fatalf("RateBytesPerSecond = (%d, %v), want (1250000, true)", rate, ok)
+	if !ok || rate != 1_187_500 {
+		t.Fatalf("RateBytesPerSecond = (%d, %v), want (1187500, true)", rate, ok)
 	}
 
 	now := time.Unix(1000, 0)
-	// Drain initial burst (~20ms @ 1.25 MB/s = 25 KB -> ~21 packets of 1200B).
+	// Drain initial burst (~20ms @ 1.1875 MB/s = ~23.75 KB -> ~20 packets of 1200B).
 	sent := 0
 	for i := 0; i < 64; i++ {
 		allowed, wait := b.Allow(now, 1200, 0)
@@ -55,7 +55,7 @@ func TestBrutalPacingRate(t *testing.T) {
 		t.Fatalf("expected bounded initial burst, sent=%d", sent)
 	}
 
-	// Simulate 1 second of steady sending; total bytes should closely match 1.25 MB/s.
+	// Simulate 1 second of steady sending; total bytes should closely match 1,187,500 B/s.
 	end := now.Add(time.Second)
 	totalBytes := 0
 	for !now.After(end) {
@@ -67,8 +67,8 @@ func TestBrutalPacingRate(t *testing.T) {
 		b.OnSent(contract.Sent{At: now, Size: 1250})
 		totalBytes += 1250
 	}
-	// Expect ~1,250,000 B (+ small burst tolerance).
-	if totalBytes < 1_200_000 || totalBytes > 1_300_000 {
-		t.Fatalf("1s paced bytes = %d, want ~1,250,000", totalBytes)
+	// Expect ~1,187,500 B (+ small burst tolerance).
+	if totalBytes < 1_140_000 || totalBytes > 1_240_000 {
+		t.Fatalf("1s paced bytes = %d, want ~1,187,500", totalBytes)
 	}
 }

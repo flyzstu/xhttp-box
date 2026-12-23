@@ -5,6 +5,7 @@ package session
 import (
 	"context"
 	"errors"
+	"math"
 	"slices"
 	"time"
 
@@ -37,11 +38,11 @@ func newRoute(id uint16) *route {
 	return newRouteWithCC(id, "", 0)
 }
 
-func newRouteWithCC(id uint16, ccName string, brutalMbps int) *route {
+func newRouteWithCC(id uint16, ccName string, brutalMbps float64) *route {
 	return &route{id: id, cc: newCongestionControl(ccName, brutalMbps), srtt: initialSRTT, variance: initialRTTVar}
 }
 
-func newCongestionControl(name string, brutalMbps int) contract.CongestionControl {
+func newCongestionControl(name string, brutalMbps float64) contract.CongestionControl {
 	switch name {
 	case "brutal":
 		return newBrutal(brutalMbps)
@@ -53,7 +54,7 @@ func newCongestionControl(name string, brutalMbps int) contract.CongestionContro
 
 type experiment struct {
 	ccName            string
-	brutalMbps        int
+	brutalMbps        float64
 	zeroRTTOpen       bool
 	current           *route
 	routes            map[uint16]*route
@@ -71,7 +72,7 @@ type Experiment interface {
 	ApplyPath(PathEvent) error
 	SetActivePaths(count int) error
 	SetCC(name string) error
-	SetBrutalMbps(mbps int) error
+	SetBrutalMbps(mbps float64) error
 	SetZeroRTTOpen(enabled bool) error
 	SetQuality(enabled bool) error
 	QualityReport() QualityReport
@@ -143,9 +144,9 @@ func (s *session) SetCC(name string) error {
 
 // SetBrutalMbps sets the target send rate (in Mbps) when cc == "brutal".
 // A value of 0 keeps the unlimited fixed-window brutal mode.
-func (s *session) SetBrutalMbps(mbps int) error {
+func (s *session) SetBrutalMbps(mbps float64) error {
 	return s.configure(func() error {
-		if mbps < 0 {
+		if math.IsNaN(mbps) || math.IsInf(mbps, 0) || mbps < 0 {
 			return wire.ErrMalformed
 		}
 		s.m2.brutalMbps = mbps

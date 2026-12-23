@@ -3,6 +3,7 @@
 package session
 
 import (
+	"math"
 	"time"
 
 	"github.com/sagernet/sing-box/protocol/udpx/internal/contract"
@@ -24,10 +25,14 @@ type brutal struct {
 	nextAllowed     time.Time
 }
 
-func newBrutal(mbps int) *brutal {
+func newBrutal(mbps float64) *brutal {
 	b := &brutal{}
-	if mbps > 0 {
-		b.rateBytesPerSec = uint64(mbps) * 1_000_000 / 8
+	if mbps > 0 && !math.IsNaN(mbps) && !math.IsInf(mbps, 0) {
+		rate := uint64(mbps * 1_000_000 / 8)
+		if rate == 0 {
+			rate = 1
+		}
+		b.rateBytesPerSec = rate
 		minBurstDur := time.Duration(uint64(brutalMinBurstPkts*wire.MaxDatagramSize) * uint64(time.Second) / b.rateBytesPerSec)
 		b.maxBurstDur = max(brutalMaxBurstDur, minBurstDur)
 	}

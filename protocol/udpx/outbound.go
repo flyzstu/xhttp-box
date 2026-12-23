@@ -168,7 +168,7 @@ type client struct {
 	fec          bool
 	outerCC      bool
 	cc           string
-	brutalMbps   int
+	brutalMbps   float64
 	pathStrategy string
 	fecPolicy    string
 	pathExplore  bool

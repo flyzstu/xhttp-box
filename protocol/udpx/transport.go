@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"slices"
@@ -53,7 +54,7 @@ type Security struct {
 	CC string `json:"cc,omitempty" enum:"cubic,bbr,bbr_quiche,brutal"`
 	// BrutalMbps caps the Brutal congestion controller's send rate in Mbps
 	// when cc == "brutal" (0 = unlimited fixed-window mode).
-	BrutalMbps int `json:"brutal_mbps,omitempty"`
+	BrutalMbps float64 `json:"brutal_mbps,omitempty"`
 	// Transport selects the outer carrier: "" / "quic" (default) or "faketcp".
 	Transport string `json:"transport,omitempty"`
 	// PathStrategy selects multipath scheduling: "round_robin" (default) or
@@ -88,7 +89,7 @@ func validateSecurity(o Security) error {
 	default:
 		return E.New("udpx: invalid fec_policy ", o.FECPolicy, ` (expected "fixed")`)
 	}
-	if o.BrutalMbps < 0 {
+	if math.IsNaN(o.BrutalMbps) || math.IsInf(o.BrutalMbps, 0) || o.BrutalMbps < 0 {
 		return E.New("udpx: brutal_mbps must be >= 0")
 	}
 	if o.PathExplore {
