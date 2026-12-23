@@ -51,6 +51,9 @@ type Security struct {
 	// or "brutal"). "bbr_quiche" selects the QUICHE-derived Go BBR from
 	// sing-quic/congestion_meta2, not the official C++ QUICHE library.
 	CC string `json:"cc,omitempty" enum:"cubic,bbr,bbr_quiche,brutal"`
+	// BrutalMbps caps the Brutal congestion controller's send rate in Mbps
+	// when cc == "brutal" (0 = unlimited fixed-window mode).
+	BrutalMbps int `json:"brutal_mbps,omitempty"`
 	// Transport selects the outer carrier: "" / "quic" (default) or "faketcp".
 	Transport string `json:"transport,omitempty"`
 	// PathStrategy selects multipath scheduling: "round_robin" (default) or
@@ -85,13 +88,19 @@ func validateSecurity(o Security) error {
 	default:
 		return E.New("udpx: invalid fec_policy ", o.FECPolicy, ` (expected "fixed")`)
 	}
+	if o.BrutalMbps < 0 {
+		return E.New("udpx: brutal_mbps must be >= 0")
+	}
 	if o.PathExplore {
 		return E.New("udpx: path_explore is not supported")
 	}
 	return nil
 }
 
-func configureSession(_ session.Experiment, _ Security) error {
+func configureSession(tr session.Experiment, sec Security) error {
+	if sec.BrutalMbps > 0 {
+		return tr.SetBrutalMbps(sec.BrutalMbps)
+	}
 	return nil
 }
 

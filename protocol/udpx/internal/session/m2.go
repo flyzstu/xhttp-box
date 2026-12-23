@@ -34,17 +34,17 @@ type route struct {
 }
 
 func newRoute(id uint16) *route {
-	return newRouteWithCC(id, "")
+	return newRouteWithCC(id, "", 0)
 }
 
-func newRouteWithCC(id uint16, ccName string) *route {
-	return &route{id: id, cc: newCongestionControl(ccName), srtt: initialSRTT, variance: initialRTTVar}
+func newRouteWithCC(id uint16, ccName string, brutalMbps int) *route {
+	return &route{id: id, cc: newCongestionControl(ccName, brutalMbps), srtt: initialSRTT, variance: initialRTTVar}
 }
 
-func newCongestionControl(name string) contract.CongestionControl {
+func newCongestionControl(name string, brutalMbps int) contract.CongestionControl {
 	switch name {
 	case "brutal":
-		return newBrutal()
+		return newBrutal(brutalMbps)
 	default:
 		// Default and legacy ("", "bbr_quiche", "bbr", "cubic") all use QUICHE BBR.
 		return newBBRQuiche()
@@ -53,6 +53,7 @@ func newCongestionControl(name string) contract.CongestionControl {
 
 type experiment struct {
 	ccName            string
+	brutalMbps        int
 	zeroRTTOpen       bool
 	current           *route
 	routes            map[uint16]*route
@@ -70,6 +71,7 @@ type Experiment interface {
 	ApplyPath(PathEvent) error
 	SetActivePaths(count int) error
 	SetCC(name string) error
+	SetBrutalMbps(mbps int) error
 	SetZeroRTTOpen(enabled bool) error
 	SetQuality(enabled bool) error
 	QualityReport() QualityReport
@@ -130,10 +132,30 @@ func (s *session) SetCC(name string) error {
 		}
 		s.m2.ccName = name
 		for _, p := range s.m2.routes {
-			p.cc = newCongestionControl(name)
+			p.cc = newCongestionControl(name, s.m2.brutalMbps)
 		}
 		if s.m2.current != nil {
 			s.cc = s.m2.current.cc
+		}
+		return nil
+	})
+}
+
+// SetBrutalMbps sets the target send rate (in Mbps) when cc == "brutal".
+// A value of 0 keeps the unlimited fixed-window brutal mode.
+func (s *session) SetBrutalMbps(mbps int) error {
+	return s.configure(func() error {
+		if mbps < 0 {
+			return wire.ErrMalformed
+		}
+		s.m2.brutalMbps = mbps
+		if s.m2.ccName == "brutal" {
+			for _, p := range s.m2.routes {
+				p.cc = newCongestionControl(s.m2.ccName, mbps)
+			}
+			if s.m2.current != nil {
+				s.cc = s.m2.current.cc
+			}
 		}
 		return nil
 	})
@@ -154,7 +176,7 @@ func (s *session) SetActivePaths(count int) error {
 			id := uint16(i)
 			p := m.routes[id]
 			if p == nil {
-				p = newRouteWithCC(id, m.ccName)
+				p = newRouteWithCC(id, m.ccName, m.brutalMbps)
 				m.routes[id] = p
 				m.used[id/64] |= uint64(1) << (id % 64)
 			}
@@ -284,7 +306,7 @@ func (s *session) move(e PathEvent) error {
 	}
 	m.generation = e.Generation
 	m.used[e.ID/64] |= mask
-	m.current = newRouteWithCC(e.ID, m.ccName)
+	m.current = newRouteWithCC(e.ID, m.ccName, m.brutalMbps)
 	m.current.generation = e.Generation
 	m.routes[e.ID] = m.current
 	if s.quality != nil {

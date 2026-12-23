@@ -39,6 +39,7 @@ type server struct {
 	fec          bool
 	outerCC      bool
 	cc           string
+	brutalMbps   int
 	pathStrategy string
 	fecPolicy    string
 	pathExplore  bool
@@ -91,6 +92,7 @@ func RegisterInbound(r *inbound.Registry) {
 			fec:          o.FEC,
 			outerCC:      o.OuterCC,
 			cc:           o.CC,
+			brutalMbps:   o.BrutalMbps,
 			pathStrategy: o.PathStrategy,
 			fecPolicy:    o.FECPolicy,
 			pathExplore:  o.PathExplore,
@@ -189,7 +191,7 @@ func (s *server) serve(q *quic.Conn) {
 }
 
 func (s *server) sessionConfig() Security {
-	return Security{PathStrategy: s.pathStrategy, FECPolicy: s.fecPolicy, PathExplore: s.pathExplore}
+	return Security{BrutalMbps: s.brutalMbps, PathStrategy: s.pathStrategy, FECPolicy: s.fecPolicy, PathExplore: s.pathExplore}
 }
 
 func (s *server) serveTCPStreams(ctx context.Context, source net.Addr, tr session.Experiment) {

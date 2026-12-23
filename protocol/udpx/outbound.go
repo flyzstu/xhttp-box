@@ -168,6 +168,7 @@ type client struct {
 	fec          bool
 	outerCC      bool
 	cc           string
+	brutalMbps   int
 	pathStrategy string
 	fecPolicy    string
 	pathExplore  bool
@@ -323,6 +324,7 @@ func RegisterOutbound(r *outbound.Registry) {
 			fec:          o.FEC,
 			outerCC:      o.OuterCC,
 			cc:           o.CC,
+			brutalMbps:   o.BrutalMbps,
 			pathStrategy: o.PathStrategy,
 			fecPolicy:    o.FECPolicy,
 			pathExplore:  o.PathExplore,
@@ -366,7 +368,7 @@ func (c *client) maxStreamsOrDefault() int { return normalizeMaxStreams(c.maxStr
 func (c *client) stripesOrDefault() int    { return normalizeStripes(c.stripes) }
 
 func (c *client) sessionConfig() Security {
-	return Security{PathStrategy: c.pathStrategy, FECPolicy: c.fecPolicy, PathExplore: c.pathExplore}
+	return Security{BrutalMbps: c.brutalMbps, PathStrategy: c.pathStrategy, FECPolicy: c.fecPolicy, PathExplore: c.pathExplore}
 }
 
 var socketRetireGrace = 15 * time.Second
