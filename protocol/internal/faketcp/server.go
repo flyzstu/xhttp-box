@@ -51,6 +51,7 @@ type activePeer struct {
 	srcMAC           [6]byte
 	tpl              packet.HeaderTemplate
 	cipher           *crypto.SessionCipher
+	isnC             uint32
 	sndNxt           uint32
 	rcvNxt           uint32
 	authSeq          uint32
@@ -223,6 +224,12 @@ func (s *ServerConn) handleFrame(pkt *packet.ParsedFrame) {
 
 func (s *ServerConn) handleSYN(key PeerKey, pkt *packet.ParsedFrame, now time.Time) {
 	s.mu.Lock()
+	if ap := s.active[key]; ap != nil && ap.isnC == pkt.Seq {
+		// Late duplicate SYN for an already-promoted flow on high-RTT paths:
+		// ignore instead of recreating a stale pending entry with a new ISN.
+		s.mu.Unlock()
+		return
+	}
 	pe, exists := s.pending[key]
 	if !exists {
 		if len(s.pending) >= s.cfg.PendingLimit {
@@ -344,6 +351,7 @@ func (s *ServerConn) handleClientAuth(key PeerKey, pkt *packet.ParsedFrame, now 
 		srcMAC:           pe.srcMAC,
 		tpl:              pe.tpl,
 		cipher:           sessCipher,
+		isnC:             pe.isnC,
 		sndNxt:           authSeq + uint32(len(serverAuth)),
 		rcvNxt:           rcvNxt,
 		authSeq:          authSeq,

@@ -189,7 +189,7 @@ func (c *ClientConn) directReadLoop() {
 
 func (c *ClientConn) performHandshake(ctx context.Context) error {
 	// Phase 1: TCP 3-way handshake (SYN -> SYN-ACK -> ACK)
-	backoff := 200 * time.Millisecond
+	backoff := 400 * time.Millisecond
 	var isnS uint32
 	for {
 		if err := c.sendSYN(); err != nil {
@@ -207,7 +207,7 @@ func (c *ClientConn) performHandshake(ctx context.Context) error {
 			timer.Stop()
 			return fmt.Errorf("%w: SYN-ACK timeout: %v", ErrHandshakeFail, ctx.Err())
 		case <-timer.C:
-			if backoff < 1500*time.Millisecond {
+			if backoff < 1600*time.Millisecond {
 				backoff *= 2
 			}
 		}
@@ -245,7 +245,7 @@ synDone:
 	}
 
 	// Phase 2: Immediately send 1-RTT ClientAuth with fixed authSeq on retry.
-	backoff = 200 * time.Millisecond
+	backoff = 400 * time.Millisecond
 	for {
 		if err := c.sendRawPayload(clientAuth, authSeq, ackNum); err != nil {
 			return fmt.Errorf("%w: send ClientAuth: %v", ErrHandshakeFail, err)
@@ -267,7 +267,7 @@ synDone:
 			timer.Stop()
 			return fmt.Errorf("%w: ServerAuth timeout: %v", ErrHandshakeFail, ctx.Err())
 		case <-timer.C:
-			if backoff < 1500*time.Millisecond {
+			if backoff < 1600*time.Millisecond {
 				backoff *= 2
 			}
 		}

@@ -24,8 +24,10 @@ import (
 )
 
 const (
-	fakeTCPKeepalive = 10 * time.Second
-	fakeTCPTimeout   = 10 * time.Second
+	fakeTCPKeepalive         = 10 * time.Second
+	fakeTCPTimeout           = 10 * time.Second
+	fakeTCPDialAttemptWindow = 3500 * time.Millisecond
+	fakeTCPDialMaxAttempts   = 2
 	fakeTCPSessIdle  = 120 * time.Second
 	fakeTCPInboxSize = 256
 )
@@ -286,15 +288,12 @@ func (c *client) startFakeTCP(scope *adapter.Scope) error {
 	return nil
 }
 
-func (c *client) dialFakeTCPSession(ctx context.Context) (*pooledSession, error) {
-	if c.fakeState == nil {
-		return nil, errors.New("udpx: faketcp client not started")
-	}
+func (c *client) dialFakeTCPConn(ctx context.Context) (*faketcp.ClientConn, error) {
 	cipher := c.cipher
 	if cipher == "" {
 		cipher = "chacha20-poly1305"
 	}
-	fc, err := faketcp.DialClientOnMux(ctx, c.fakeState.mux, faketcp.ClientConfig{
+	cfg := faketcp.ClientConfig{
 		Env:               c.fakeState.env,
 		ServerIP:          c.fakeState.serverIP,
 		ServerPort:        c.addr.Port,
@@ -303,8 +302,33 @@ func (c *client) dialFakeTCPSession(ctx context.Context) (*pooledSession, error)
 		TLS:               crypto.TLSOptions{Enabled: true, SNI: c.serverName},
 		VerifyChecksum:    true,
 		KeepaliveInterval: fakeTCPKeepalive,
-		HandshakeTimeout:  fakeTCPTimeout,
-	})
+		HandshakeTimeout:  fakeTCPDialAttemptWindow,
+	}
+	var lastErr error
+	for attempt := range fakeTCPDialMaxAttempts {
+		if ctx.Err() != nil {
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, ctx.Err()
+		}
+		fc, err := faketcp.DialClientOnMux(ctx, c.fakeState.mux, cfg)
+		if err == nil {
+			return fc, nil
+		}
+		lastErr = err
+		if attempt+1 >= fakeTCPDialMaxAttempts || ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, lastErr
+}
+
+func (c *client) dialFakeTCPSession(ctx context.Context) (*pooledSession, error) {
+	if c.fakeState == nil {
+		return nil, errors.New("udpx: faketcp client not started")
+	}
+	fc, err := c.dialFakeTCPConn(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -350,21 +374,7 @@ func (c *client) listenFakeTCPPacket(ctx context.Context) (net.PacketConn, error
 	if c.fakeState == nil {
 		return nil, errors.New("udpx: faketcp client not started")
 	}
-	cipher := c.cipher
-	if cipher == "" {
-		cipher = "chacha20-poly1305"
-	}
-	fc, err := faketcp.DialClientOnMux(ctx, c.fakeState.mux, faketcp.ClientConfig{
-		Env:               c.fakeState.env,
-		ServerIP:          c.fakeState.serverIP,
-		ServerPort:        c.addr.Port,
-		PSK:               []byte(c.psk),
-		Cipher:            cipher,
-		TLS:               crypto.TLSOptions{Enabled: true, SNI: c.serverName},
-		VerifyChecksum:    true,
-		KeepaliveInterval: fakeTCPKeepalive,
-		HandshakeTimeout:  fakeTCPTimeout,
-	})
+	fc, err := c.dialFakeTCPConn(ctx)
 	if err != nil {
 		return nil, err
 	}
