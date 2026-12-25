@@ -1,6 +1,7 @@
 package v2rayxhttp
 
 import (
+	"io"
 	"net/http"
 	"sync"
 	"time"
@@ -128,15 +129,39 @@ func (m *xmuxManager) consumeRequestLocked(client *xmuxClient) {
 	}
 }
 
+func (m *xmuxManager) retire(client *xmuxClient) {
+	if client == nil {
+		return
+	}
+	m.access.Lock()
+	alreadyRetired := client.retired
+	client.retired = true
+	for i, c := range m.clients {
+		if c == client {
+			last := len(m.clients) - 1
+			m.clients[i] = m.clients[last]
+			m.clients[last] = nil
+			m.clients = m.clients[:last]
+			break
+		}
+	}
+	running := client.running
+	m.access.Unlock()
+	if !alreadyRetired || running == 0 {
+		closeIdleConnections(client.transport)
+	}
+}
+
 func (m *xmuxManager) doneConnection(client *xmuxClient) {
 	m.access.Lock()
 	if client.running > 0 {
 		client.running--
 	}
-	if client.retired && client.running == 0 {
+	shouldClose := client.retired && client.running == 0
+	m.access.Unlock()
+	if shouldClose {
 		closeIdleConnections(client.transport)
 	}
-	m.access.Unlock()
 }
 
 func (m *xmuxManager) pickLocked(connection bool) *xmuxClient {
@@ -218,16 +243,26 @@ func (m *xmuxManager) Close() {
 		return
 	}
 	m.closed = true
-	for _, client := range m.clients {
-		client.retired = true
-		closeIdleConnections(client.transport)
-	}
+	clients := m.clients
 	m.clients = nil
+	for _, client := range clients {
+		client.retired = true
+	}
 	m.access.Unlock()
+	for _, client := range clients {
+		closeTransport(client.transport)
+	}
 }
 
 func closeIdleConnections(transport http.RoundTripper) {
 	if pool, ok := transport.(interface{ CloseIdleConnections() }); ok {
 		pool.CloseIdleConnections()
+	}
+}
+
+func closeTransport(transport http.RoundTripper) {
+	closeIdleConnections(transport)
+	if closer, ok := transport.(io.Closer); ok {
+		_ = closer.Close()
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/sagernet/sing-box/option"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -59,6 +60,7 @@ type config struct {
 	scMaxPost, scMinInterval, scStreamUp                       byteRange
 	uplinkChunk                                                byteRange
 	maxBufferedPosts, maxHeaderBytes                           int
+	h2Params                                                   option.V2RayXHTTPH2ParamsOptions
 	quic                                                       option.QUICOptions
 	noGRPCHeader, noSSEHeader                                  bool
 	sessionTable                                               string
@@ -93,6 +95,7 @@ func newConfig(options option.V2RayXHTTPOptions) (*config, error) {
 		scStreamUp:       makeRange(options.SCStreamUpServerSecs, 20, 80),
 		maxBufferedPosts: options.SCMaxBufferedPosts,
 		maxHeaderBytes:   options.ServerMaxHeaderBytes,
+		h2Params:         options.H2Params,
 		quic:             options.QUIC,
 		noGRPCHeader:     options.NoGRPCHeader,
 		noSSEHeader:      options.NoSSEHeader,
@@ -188,7 +191,67 @@ func newConfig(options option.V2RayXHTTPOptions) (*config, error) {
 	if c.maxHeaderBytes == 0 {
 		c.maxHeaderBytes = 8192
 	}
+	if err := validateH2Params(c.h2Params); err != nil {
+		return nil, err
+	}
 	return c, nil
+}
+
+func validateH2Params(params option.V2RayXHTTPH2ParamsOptions) error {
+	if params.MaxConcurrentStreams < 0 ||
+		params.MaxDecoderHeaderTableSize < 0 ||
+		params.MaxEncoderHeaderTableSize < 0 ||
+		params.MaxReadFrameSize < 0 ||
+		params.MaxReceiveBufferPerConnection < 0 ||
+		params.MaxReceiveBufferPerStream < 0 ||
+		params.SendPingTimeout < 0 ||
+		params.PingTimeout < 0 ||
+		params.WriteByteTimeout < 0 {
+		return E.New("invalid xhttp h2_params: negative value")
+	}
+	return nil
+}
+
+func (c *config) buildHTTP2Config(defaults *http.HTTP2Config) *http.HTTP2Config {
+	cfg := new(http.HTTP2Config)
+	if defaults != nil {
+		*cfg = *defaults
+	}
+	p := c.h2Params
+	if p.MaxConcurrentStreams > 0 {
+		cfg.MaxConcurrentStreams = p.MaxConcurrentStreams
+	}
+	if p.StrictMaxConcurrentRequests {
+		cfg.StrictMaxConcurrentRequests = true
+	}
+	if p.MaxDecoderHeaderTableSize > 0 {
+		cfg.MaxDecoderHeaderTableSize = p.MaxDecoderHeaderTableSize
+	}
+	if p.MaxEncoderHeaderTableSize > 0 {
+		cfg.MaxEncoderHeaderTableSize = p.MaxEncoderHeaderTableSize
+	}
+	if p.MaxReadFrameSize > 0 {
+		cfg.MaxReadFrameSize = p.MaxReadFrameSize
+	}
+	if p.MaxReceiveBufferPerConnection > 0 {
+		cfg.MaxReceiveBufferPerConnection = p.MaxReceiveBufferPerConnection
+	}
+	if p.MaxReceiveBufferPerStream > 0 {
+		cfg.MaxReceiveBufferPerStream = p.MaxReceiveBufferPerStream
+	}
+	if p.SendPingTimeout > 0 {
+		cfg.SendPingTimeout = time.Duration(p.SendPingTimeout)
+	}
+	if p.PingTimeout > 0 {
+		cfg.PingTimeout = time.Duration(p.PingTimeout)
+	}
+	if p.WriteByteTimeout > 0 {
+		cfg.WriteByteTimeout = time.Duration(p.WriteByteTimeout)
+	}
+	if p.PermitProhibitedCipherSuites {
+		cfg.PermitProhibitedCipherSuites = true
+	}
+	return cfg
 }
 
 func normalizedUplinkChunk(value option.V2RayXHTTPRange, placement string, postLimit byteRange) byteRange {

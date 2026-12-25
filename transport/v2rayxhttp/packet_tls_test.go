@@ -51,13 +51,13 @@ func packetTLSTarget(t testing.TB) (*clientTarget, *atomic.Int32) {
 
 func BenchmarkPacketTLSHTTP1(b *testing.B) {
 	target, count := packetTLSTarget(b)
-	transport := target.xmux.acquireRequest().transport
+	client := target.xmux.acquireRequest()
 	payload := make([]byte, 16384)
 	scratch := make([]byte, 4096)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := range b.N {
-		if err := target.sendPacket(b.Context(), transport, "test", uint64(i), nil, payload, scratch); err != nil {
+		if err := target.sendPacket(b.Context(), client, "test", uint64(i), nil, payload, scratch); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -66,9 +66,9 @@ func BenchmarkPacketTLSHTTP1(b *testing.B) {
 
 func TestPacketTLSHTTP1Reuse(t *testing.T) {
 	target, count := packetTLSTarget(t)
-	transport := target.xmux.acquireRequest().transport
+	client := target.xmux.acquireRequest()
 	for i := range 5 {
-		require.NoError(t, target.sendPacket(t.Context(), transport, "test", uint64(i), nil, []byte("packet"), nil))
+		require.NoError(t, target.sendPacket(t.Context(), client, "test", uint64(i), nil, []byte("packet"), nil))
 	}
 	require.EqualValues(t, 1, count.Load())
 }

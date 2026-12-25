@@ -69,10 +69,10 @@ func NewServer(ctx context.Context, logger logger.ContextLogger, options option.
 			protocols.SetUnencryptedHTTP2(true)
 			return protocols
 		}(),
-		HTTP2: &http.HTTP2Config{
+		HTTP2: config.buildHTTP2Config(&http.HTTP2Config{
 			MaxReceiveBufferPerStream:     httpclient.DefaultHTTP2StreamReceiveWindow,
 			MaxReceiveBufferPerConnection: httpclient.DefaultHTTP2ConnectionReceiveWindow,
-		},
+		}),
 		BaseContext: func(net.Listener) context.Context { return ctx },
 		ConnContext: func(ctx context.Context, conn net.Conn) context.Context { return log.ContextWithNewID(ctx) },
 	}
@@ -90,7 +90,10 @@ func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	}
 	s.writeCORS(writer, request)
 	s.config.applyResponsePadding(writer)
-	if request.Method == http.MethodOptions {
+	// A real CORS preflight always carries Access-Control-Request-Method.
+	// An OPTIONS request without it is an uplink request (uplink_http_method: "OPTIONS")
+	// and must go through normal uplink handling below.
+	if request.Method == http.MethodOptions && request.Header.Get("Access-Control-Request-Method") != "" {
 		writer.WriteHeader(http.StatusOK)
 		return
 	}
@@ -173,6 +176,21 @@ func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		s.invalid(writer, request, http.StatusMethodNotAllowed, E.New("unsupported xhttp method"))
 		return
 	}
+	reader := io.Reader(request.Body)
+	var session *serverSession
+	if sessionID != "" {
+		session = s.session(sessionID)
+		if session == nil {
+			s.invalid(writer, request, http.StatusServiceUnavailable, E.New("xhttp server closed"))
+			return
+		}
+		if !session.getBound.CompareAndSwap(false, true) {
+			s.invalid(writer, request, http.StatusForbidden, E.New("duplicate GET request on xhttp session"))
+			return
+		}
+		session.markConnected()
+		reader = session.reader
+	}
 	// Go's HTTP/1.1 server otherwise drains a request body before flushing the
 	// response. XHTTP stream-one deliberately needs both directions live.
 	if request.Body != nil {
@@ -186,17 +204,6 @@ func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	writer.WriteHeader(http.StatusOK)
 	if flusher, ok := writer.(http.Flusher); ok {
 		flusher.Flush()
-	}
-
-	reader := io.Reader(request.Body)
-	var session *serverSession
-	if sessionID != "" {
-		session = s.session(sessionID)
-		if session == nil {
-			return
-		}
-		session.markConnected()
-		reader = session.reader
 	}
 	response := newResponseConn(reader, writer, request.Context().Done())
 	defer response.Close()
@@ -363,6 +370,7 @@ type serverSession struct {
 	expiryMu   sync.Mutex
 	expiry     *time.Timer
 	connected  bool
+	getBound   atomic.Bool
 	packetOnce sync.Once
 	closeOnce  sync.Once
 

@@ -188,7 +188,23 @@ type V2RayXHTTPOptions struct {
 	SCMaxBufferedPosts   int                         `json:"sc_max_buffered_posts,omitempty"`
 	SCStreamUpServerSecs V2RayXHTTPRange             `json:"sc_stream_up_server_secs,omitempty"`
 	ServerMaxHeaderBytes int                         `json:"server_max_header_bytes,omitempty"`
+	H2Params             V2RayXHTTPH2ParamsOptions   `json:"h2_params,omitempty"`
 	QUIC                 QUICOptions                 `json:"quic,omitempty"`
 	XMUX                 V2RayXHTTPXmuxOptions       `json:"xmux,omitempty"`
 	DownloadSettings     *V2RayXHTTPDownloadSettings `json:"download_settings,omitempty"`
+}
+
+// V2RayXHTTPH2ParamsOptions maps to Go's net/http.HTTP2Config parameters.
+type V2RayXHTTPH2ParamsOptions struct {
+	MaxConcurrentStreams          int                `json:"max_concurrent_streams,omitempty"`
+	StrictMaxConcurrentRequests   bool               `json:"strict_max_concurrent_requests,omitempty"`
+	MaxDecoderHeaderTableSize     int                `json:"max_decoder_header_table_size,omitempty"`
+	MaxEncoderHeaderTableSize     int                `json:"max_encoder_header_table_size,omitempty"`
+	MaxReadFrameSize              int                `json:"max_read_frame_size,omitempty"`
+	MaxReceiveBufferPerConnection int                `json:"max_receive_buffer_per_connection,omitempty"`
+	MaxReceiveBufferPerStream     int                `json:"max_receive_buffer_per_stream,omitempty"`
+	SendPingTimeout               badoption.Duration `json:"send_ping_timeout,omitempty"`
+	PingTimeout                   badoption.Duration `json:"ping_timeout,omitempty"`
+	WriteByteTimeout              badoption.Duration `json:"write_byte_timeout,omitempty"`
+	PermitProhibitedCipherSuites  bool               `json:"permit_prohibited_cipher_suites,omitempty"`
 }

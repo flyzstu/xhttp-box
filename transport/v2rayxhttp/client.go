@@ -101,26 +101,32 @@ func newClientTarget(dialer N.Dialer, serverAddr M.Socksaddr, config *config, tl
 			tlsConfig.SetNextProtos([]string{"h2"})
 		}
 		tlsDialer := tls.NewDialer(dialer, tlsConfig)
-		if nextProtos := tlsConfig.NextProtos(); len(nextProtos) == 1 && nextProtos[0] == "http/1.1" {
+		disableH1KeepAlives := resolvedMode(config.mode, isRealityClient(tlsConfig), false) != "packet-up"
+		sendPingTimeout := 30 * time.Second
+		if config.xmux.keepAlivePeriod > 0 {
+			sendPingTimeout = config.xmux.keepAlivePeriod
+		}
+		h2Config := config.buildHTTP2Config(&http.HTTP2Config{
+			SendPingTimeout: sendPingTimeout,
+			PingTimeout:     15 * time.Second,
+		})
+		nextProtos := tlsConfig.NextProtos()
+		if len(nextProtos) == 1 && nextProtos[0] == "http/1.1" {
 			newTransport = func() http.RoundTripper {
 				return &http.Transport{
 					DialTLSContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
 						return tlsDialer.DialTLSContext(ctx, serverAddr)
 					},
 					// Sequential packet uploads can share the TLS connection.
-					DisableKeepAlives: resolvedMode(config.mode, isRealityClient(tlsConfig), false) != "packet-up",
+					DisableKeepAlives: disableH1KeepAlives,
 					MaxIdleConns:      64, MaxIdleConnsPerHost: 64, IdleConnTimeout: 30 * time.Minute,
 				}
 			}
-		} else {
-			sendPingTimeout := 30 * time.Second
-			if config.xmux.keepAlivePeriod > 0 {
-				sendPingTimeout = config.xmux.keepAlivePeriod
-			}
+		} else if len(nextProtos) == 1 && nextProtos[0] == "h2" {
 			// HTTP/2 prior knowledge: the dialer returns a sing tls.Conn
 			// wrapper (uTLS, reality, or std), which is not a *crypto/tls.Conn,
 			// so the stdlib ALPN upgrade path cannot observe the negotiated
-			// protocol.
+			// protocol directly.
 			protocols := new(http.Protocols)
 			protocols.SetUnencryptedHTTP2(true)
 			newTransport = func() http.RoundTripper {
@@ -129,10 +135,16 @@ func newClientTarget(dialer N.Dialer, serverAddr M.Socksaddr, config *config, tl
 						return tlsDialer.DialTLSContext(ctx, serverAddr)
 					},
 					Protocols: protocols,
-					HTTP2: &http.HTTP2Config{
-						SendPingTimeout: sendPingTimeout,
-						PingTimeout:     15 * time.Second,
-					},
+					HTTP2:     cloneHTTP2Config(h2Config),
+				}
+			}
+		} else {
+			newTransport = func() http.RoundTripper {
+				return &alpnRoundTripper{
+					tlsDialer:           tlsDialer,
+					serverAddr:          serverAddr,
+					disableH1KeepAlives: disableH1KeepAlives,
+					h2Config:            h2Config,
 				}
 			}
 		}
@@ -181,7 +193,7 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 	}
 	if mode == "stream-one" {
 		reader, writer := io.Pipe()
-		response, err := c.upload.openStream(ctx, streamCtx, uploadClient.transport, http.MethodPost, sessionID, reader)
+		response, err := c.upload.openStream(ctx, streamCtx, uploadClient, c.upload.config.uplinkMethod, sessionID, reader)
 		if err != nil {
 			cancelConnection()
 			_ = writer.Close()
@@ -190,7 +202,7 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 		}
 		return &splitConn{reader: response.Body, writer: writer, cancel: cancelConnection, onClose: closeXMuxClients}, nil
 	}
-	response, err := downloadTarget.openStream(ctx, streamCtx, downloadClient.transport, http.MethodGet, sessionID, nil)
+	response, err := downloadTarget.openStream(ctx, streamCtx, downloadClient, http.MethodGet, sessionID, nil)
 	if err != nil {
 		cancelConnection()
 		closeXMuxClients()
@@ -202,7 +214,7 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 		c.upload.xmux.consumeRequest(uploadClient)
 		reader, writer := io.Pipe()
 		go func() {
-			response, err := c.upload.openStream(streamCtx, streamCtx, uploadClient.transport, c.upload.config.uplinkMethod, sessionID, reader)
+			response, err := c.upload.openStream(streamCtx, streamCtx, uploadClient, c.upload.config.uplinkMethod, sessionID, reader)
 			if err != nil {
 				_ = reader.CloseWithError(err)
 				return
@@ -232,7 +244,7 @@ func resolvedMode(mode string, reality, downloadSettings bool) string {
 	return "packet-up"
 }
 
-func (c *clientTarget) openStream(waitCtx, requestParent context.Context, transport http.RoundTripper, method, sessionID string, body io.Reader) (*http.Response, error) {
+func (c *clientTarget) openStream(waitCtx, requestParent context.Context, client *xmuxClient, method, sessionID string, body io.Reader) (*http.Response, error) {
 	if err := waitCtx.Err(); err != nil {
 		return nil, err
 	}
@@ -255,8 +267,11 @@ func (c *clientTarget) openStream(waitCtx, requestParent context.Context, transp
 		GotConn: func(httptrace.GotConnInfo) { notifyConnection() },
 	}))
 	go func() {
-		response, roundTripErr := transport.RoundTrip(request)
+		response, roundTripErr := client.transport.RoundTrip(request)
 		if roundTripErr != nil {
+			if requestCtx.Err() == nil && c.xmux != nil {
+				c.xmux.retire(client)
+			}
 			reader.set(nil, roundTripErr)
 			notifyConnection()
 			return
@@ -349,7 +364,7 @@ func (r *waitingResponseBody) Close() error {
 	return nil
 }
 
-func (c *clientTarget) sendPacket(ctx context.Context, transport http.RoundTripper, sessionID string, sequence uint64, backing *packetBuffer, payload, scratch []byte) error {
+func (c *clientTarget) sendPacket(ctx context.Context, client *xmuxClient, sessionID string, sequence uint64, backing *packetBuffer, payload, scratch []byte) error {
 	request, err := http.NewRequestWithContext(ctx, c.config.uplinkMethod, c.requestURL, nil)
 	if err != nil {
 		return err
@@ -359,8 +374,11 @@ func (c *clientTarget) sendPacket(ctx context.Context, transport http.RoundTripp
 		backing.refs.Add(1)
 		body.backing = backing
 	}
-	response, err := transport.RoundTrip(request)
+	response, err := client.transport.RoundTrip(request)
 	if err != nil {
+		if ctx.Err() == nil && c.xmux != nil {
+			c.xmux.retire(client)
+		}
 		return err
 	}
 	defer response.Body.Close()
@@ -369,6 +387,137 @@ func (c *clientTarget) sendPacket(ctx context.Context, transport http.RoundTripp
 		return E.New("xhttp: unexpected upload status: ", response.Status)
 	}
 	return nil
+}
+
+func cloneHTTP2Config(cfg *http.HTTP2Config) *http.HTTP2Config {
+	if cfg == nil {
+		return nil
+	}
+	cloned := *cfg
+	return &cloned
+}
+
+// alpnRoundTripper negotiates HTTP/2 vs HTTP/1.1 dynamically from the TLS
+// connection's ALPN state (including uTLS and Reality wrappers) without
+// wasting an extra handshake.
+type alpnRoundTripper struct {
+	tlsDialer           tls.Dialer
+	serverAddr          M.Socksaddr
+	disableH1KeepAlives bool
+	h2Config            *http.HTTP2Config
+
+	probeMu   sync.Mutex
+	mu        sync.Mutex
+	proto     string
+	active    *http.Transport
+	firstMu   sync.Mutex
+	firstConn net.Conn
+}
+
+func (a *alpnRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	transport, err := a.ensureTransport(req.Context())
+	if err != nil {
+		return nil, err
+	}
+	return transport.RoundTrip(req)
+}
+
+func (a *alpnRoundTripper) ensureTransport(ctx context.Context) (*http.Transport, error) {
+	a.mu.Lock()
+	if a.active != nil {
+		transport := a.active
+		a.mu.Unlock()
+		return transport, nil
+	}
+	a.mu.Unlock()
+
+	a.probeMu.Lock()
+	defer a.probeMu.Unlock()
+
+	a.mu.Lock()
+	if a.active != nil {
+		transport := a.active
+		a.mu.Unlock()
+		return transport, nil
+	}
+	a.mu.Unlock()
+
+	conn, err := a.tlsDialer.DialTLSContext(ctx, a.serverAddr)
+	if err != nil {
+		return nil, err
+	}
+	negotiated := conn.ConnectionState().NegotiatedProtocol
+	if negotiated == "" {
+		negotiated = "http/1.1"
+	}
+
+	a.firstMu.Lock()
+	a.firstConn = conn
+	a.firstMu.Unlock()
+
+	dialFn := func(dialCtx context.Context, _, _ string) (net.Conn, error) {
+		a.firstMu.Lock()
+		cached := a.firstConn
+		a.firstConn = nil
+		a.firstMu.Unlock()
+		if cached != nil {
+			return cached, nil
+		}
+		nextConn, dialErr := a.tlsDialer.DialTLSContext(dialCtx, a.serverAddr)
+		if dialErr != nil {
+			return nil, dialErr
+		}
+		nextProto := nextConn.ConnectionState().NegotiatedProtocol
+		if nextProto == "" {
+			nextProto = "http/1.1"
+		}
+		if nextProto != negotiated {
+			_ = nextConn.Close()
+			return nil, E.New("xhttp: ALPN protocol changed from ", negotiated, " to ", nextProto)
+		}
+		return nextConn, nil
+	}
+
+	var chosen *http.Transport
+	if negotiated == "h2" {
+		protocols := new(http.Protocols)
+		protocols.SetUnencryptedHTTP2(true)
+		chosen = &http.Transport{
+			DialTLSContext: dialFn,
+			Protocols:      protocols,
+			HTTP2:          cloneHTTP2Config(a.h2Config),
+		}
+	} else {
+		chosen = &http.Transport{
+			DialTLSContext:      dialFn,
+			DisableKeepAlives:   a.disableH1KeepAlives,
+			MaxIdleConns:        64,
+			MaxIdleConnsPerHost: 64,
+			IdleConnTimeout:     30 * time.Minute,
+		}
+	}
+
+	a.mu.Lock()
+	a.proto = negotiated
+	a.active = chosen
+	a.mu.Unlock()
+	return chosen, nil
+}
+
+func (a *alpnRoundTripper) CloseIdleConnections() {
+	a.firstMu.Lock()
+	cached := a.firstConn
+	a.firstConn = nil
+	a.firstMu.Unlock()
+	if cached != nil {
+		_ = cached.Close()
+	}
+	a.mu.Lock()
+	active := a.active
+	a.mu.Unlock()
+	if active != nil {
+		active.CloseIdleConnections()
+	}
 }
 
 func (c *Client) Close() error {
@@ -522,7 +671,7 @@ func (w *packetWriter) run() {
 				timer.Reset(interval)
 			}
 		}
-		err := w.target.sendPacket(w.ctx, w.xmuxClient.transport, w.sessionID, sequence, backing, payload, w.scratch[:])
+		err := w.target.sendPacket(w.ctx, w.xmuxClient, w.sessionID, sequence, backing, payload, w.scratch[:])
 		if remainder == nil {
 			backing.release()
 			backing = nil
