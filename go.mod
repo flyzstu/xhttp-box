@@ -7,7 +7,6 @@ toolchain go1.26.12
 require (
 	filippo.io/age v1.3.1
 	github.com/alicebob/miniredis/v2 v2.35.0
-	github.com/anytls/sing-anytls v0.0.13
 	github.com/caddyserver/certmagic v0.25.3-0.20260421143802-60d9d8b415d6
 	github.com/caddyserver/zerossl v0.1.5
 	github.com/coder/websocket v1.8.15
@@ -129,7 +128,6 @@ require (
 	github.com/puzpuzpuz/xsync/v4 v4.5.1 // indirect
 	github.com/quic-go/qpack v0.6.0 // indirect
 	github.com/safchain/ethtool v0.7.0 // indirect
-	github.com/sagernet/sing-anytls v0.0.0-20261130041010-3d7db6ab4eb1 // indirect
 	github.com/spf13/pflag v1.0.10 // indirect
 	github.com/tailscale/certstore v0.1.1-0.20260409135935-3638fb84b77d // indirect
 	github.com/tailscale/hujson v0.0.0-20260727124030-b80ff77dac4f // indirect
@@ -155,5 +153,3 @@ require (
 )
 
 replace github.com/metacubex/utls => github.com/flyzstu/utls v1.8.7-chrome152.3
-
-replace github.com/anytls/sing-anytls => github.com/flyzstu/sing-anytls v0.0.13-xhttp.3

@@ -7,17 +7,17 @@ import (
 	"io"
 	"net"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/transport/anytls"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 
-	anytls "github.com/anytls/sing-anytls"
-	"github.com/anytls/sing-anytls/padding"
 	"github.com/stretchr/testify/require"
 )
 
@@ -40,20 +40,30 @@ func TestAnyTLSOutboundReuse(t *testing.T) {
 	ln, err := tls.Listen("tcp4", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}})
 	require.NoError(t, err)
 	defer ln.Close()
-	svc, err := anytls.NewService(anytls.ServiceConfig{
-		Users:         []anytls.User{{Name: "test", Password: "loopback"}},
-		PaddingScheme: padding.DefaultPaddingScheme, Handler: echoHandler{}, Logger: logger,
+	svc, err := anytls.NewMultiService[string](anytls.ServiceOptions{
+		PaddingScheme: anytls.DefaultPaddingScheme,
+		Handler:       echoHandler{},
+		Logger:        logger,
 	})
 	require.NoError(t, err)
-	finished := make(chan error, 1)
+	require.NoError(t, svc.UpdateUsers([]string{"test"}, []string{"loopback"}))
+	var wg sync.WaitGroup
+	wg.Add(1)
 	go func() {
-		c, err := ln.Accept()
-		if err == nil {
-			defer c.Close()
-			_ = c.SetDeadline(time.Now().Add(10 * time.Second))
-			err = svc.NewConnection(ctx, c, M.SocksaddrFromNet(c.RemoteAddr()), nil)
+		defer wg.Done()
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			wg.Add(1)
+			go func(conn net.Conn) {
+				defer wg.Done()
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+				_ = svc.NewConnection(ctx, conn, M.SocksaddrFromNet(conn.RemoteAddr()), nil)
+			}(c)
 		}
-		finished <- err
 	}()
 	addr := M.SocksaddrFromNet(ln.Addr())
 	var opts option.AnyTLSOutboundOptions
@@ -62,10 +72,11 @@ func TestAnyTLSOutboundReuse(t *testing.T) {
 	opts.TLS = &option.OutboundTLSOptions{Enabled: true, Certificate: []string{string(root)}}
 	out, err := NewOutbound(ctx, nil, logger, "test", opts)
 	require.NoError(t, err)
+	require.Equal(t, "anytls", out.Type())
 	scope := adapter.NewScope(ctx, logger)
 	defer scope.Close()
 	require.NoError(t, scope.Start("anytls", out.(adapter.Lifecycle), adapter.StartStateInitialize))
-	for _, msg := range []string{"first", "reused"} {
+	echo := func(msg string) {
 		c, err := out.DialContext(ctx, "tcp", M.ParseSocksaddr("echo.invalid:443"))
 		require.NoError(t, err)
 		require.NoError(t, c.SetDeadline(time.Now().Add(5*time.Second)))
@@ -77,11 +88,21 @@ func TestAnyTLSOutboundReuse(t *testing.T) {
 		require.Equal(t, msg, string(reply))
 		require.NoError(t, c.Close())
 	}
+	echo("first")
+	echo("reused")
+
+	keeper := out.(adapter.IdleConnectionKeeper)
+	keeper.CloseIdleConnections()
+	echo("after-close-idle")
+
+	keeper.SetKeepIdleConnections(false)
+	echo("no-keep-idle")
+	keeper.SetKeepIdleConnections(true)
+
+	out.(adapter.InterfaceUpdateListener).InterfaceUpdated(ctx)
+	echo("after-reset")
+
 	require.NoError(t, scope.Close())
-	select {
-	case err := <-finished:
-		require.NoError(t, err)
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
-	}
+	_ = ln.Close()
+	wg.Wait()
 }

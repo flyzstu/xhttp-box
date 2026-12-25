@@ -12,13 +12,12 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/transport/anytls"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/uot"
-
-	anytls "github.com/anytls/sing-anytls"
 )
 
 func RegisterOutbound(registry *outbound.Registry) {
@@ -28,15 +27,15 @@ func RegisterOutbound(registry *outbound.Registry) {
 var (
 	_ adapter.OutboundWithMultiplex   = (*Outbound)(nil)
 	_ adapter.InterfaceUpdateListener = (*Outbound)(nil)
+	_ adapter.IdleConnectionKeeper    = (*Outbound)(nil)
 )
 
 type Outbound struct {
 	outbound.Adapter
-	ctx           context.Context
 	dialer        tls.Dialer
 	server        M.Socksaddr
 	tlsConfig     tls.Config
-	clientOptions anytls.ClientConfig
+	clientOptions anytls.ClientOptions
 	client        *anytls.Client
 	uotClient     *uot.Client
 	logger        log.ContextLogger
@@ -45,7 +44,6 @@ type Outbound struct {
 func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.AnyTLSOutboundOptions) (adapter.Outbound, error) {
 	outbound := &Outbound{
 		Adapter: outbound.NewAdapterWithDialerOptions(C.TypeAnyTLS, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.DialerOptions),
-		ctx:     ctx,
 		server:  options.ServerOptions.Build(),
 		logger:  logger,
 	}
@@ -53,9 +51,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		return nil, C.ErrTLSRequired
 	}
 	// TCP Fast Open is incompatible with anytls because TFO creates a lazy connection
-	// that only establishes on first write. The lazy connection returns an empty address
-	// before establishment, but anytls SOCKS wrapper tries to access the remote address
-	// during handshake, causing a null pointer dereference crash.
+	// that only establishes on first write.
 	if options.DialerOptions.TCPFastOpen {
 		return nil, E.New("tcp_fast_open is not supported with anytls outbound")
 	}
@@ -77,14 +73,13 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 
 	outbound.dialer = tls.NewDialer(outboundDialer, tlsConfig)
 
-	metadata := options.ClientMetadata
-	outbound.clientOptions = anytls.ClientConfig{
+	outbound.clientOptions = anytls.ClientOptions{
 		Password:                 options.Password,
-		ClientMetadata:           &metadata,
+		ClientMetadata:           options.ClientMetadata,
+		DialOut:                  outbound.dialOut,
 		IdleSessionCheckInterval: options.IdleSessionCheckInterval.Build(),
 		IdleSessionTimeout:       options.IdleSessionTimeout.Build(),
 		MinIdleSession:           options.MinIdleSession,
-		DialOut:                  outbound.dialOut,
 		Logger:                   logger,
 	}
 	return outbound, nil
@@ -94,14 +89,14 @@ func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStateInitialize {
 		return nil
 	}
-	client, err := anytls.NewClient(h.ctx, h.clientOptions)
+	client, err := anytls.NewClient(h.clientOptions)
 	if err != nil {
 		return err
 	}
 	scope.Add(client.Close)
 	h.client = client
 	h.uotClient = &uot.Client{
-		Dialer:  anytlsDialer(client.CreateProxy),
+		Dialer:  anytlsDialer(client.DialContext),
 		Version: uot.Version,
 	}
 	return nil
@@ -131,6 +126,18 @@ func (h *Outbound) InterfaceUpdated(ctx context.Context) {
 	}
 }
 
+func (h *Outbound) SetKeepIdleConnections(keep bool) {
+	if h.client != nil {
+		h.client.SetKeepIdleConnections(keep)
+	}
+}
+
+func (h *Outbound) CloseIdleConnections() {
+	if h.client != nil {
+		h.client.CloseIdleConnections()
+	}
+}
+
 func (h *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	ctx, metadata := adapter.ExtendContext(ctx)
 	metadata.Outbound = h.Tag()
@@ -138,7 +145,7 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 	switch N.NetworkName(network) {
 	case N.NetworkTCP:
 		h.logger.InfoContext(ctx, "outbound connection to ", destination)
-		return h.client.CreateProxy(ctx, destination)
+		return h.client.DialContext(ctx, destination)
 	case N.NetworkUDP:
 		h.logger.InfoContext(ctx, "outbound UoT packet connection to ", destination)
 		return h.uotClient.DialContext(ctx, network, destination)
