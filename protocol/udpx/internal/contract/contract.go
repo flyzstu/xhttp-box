@@ -30,6 +30,15 @@ type PacketIO interface {
 	Close() error
 }
 
+// DirectPacketSender is an optional PacketIO capability for non-blocking links
+// (such as AF_PACKET FakeTCP or in-memory test links). When implemented, the
+// session event loop can invoke SendDirect synchronously without bouncing
+// every packet through the background writer goroutine, preserving strict
+// post-send CC accounting while eliminating per-packet goroutine handoffs.
+type DirectPacketSender interface {
+	SendDirect(Packet) error
+}
+
 // Timer is a one-shot timer. When replaced, the old timer must be stopped and
 // its late event ignored.
 type Timer interface {

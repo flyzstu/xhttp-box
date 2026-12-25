@@ -32,7 +32,8 @@ const (
 
 	initialCredit    uint64 = 1048576
 	creditStep       uint64 = 262144
-	maxStreamRecv           = 1024 * 1024 // per stream, ordered + reordered
+	maxStreamRecv           = 1024 * 1024     // M1 fixed per-stream recv cap
+	maxM2StreamRecv         = 4 * 1024 * 1024 // M2 dynamic BDP per-stream recv cap
 	maxConnRecv             = 16 * 1024 * 1024
 	maxRecvPNs              = 4096
 	maxInflight             = 4096
@@ -43,6 +44,7 @@ const (
 
 	sendPipelineDepth    = 1
 	maxSendBurst         = 1
+	maxDirectSendBurst   = 8
 	maxRecvBatch         = 16
 	ackCoalesceThreshold = 2
 	ackCoalesceDelay     = 3 * time.Millisecond
@@ -237,12 +239,14 @@ type ackPendingEntry struct {
 }
 
 type session struct {
-	version byte
-	m2      *experiment
-	client  bool
-	io      contract.PacketIO
-	clock   contract.Clock
-	cc      contract.CongestionControl
+	version   byte
+	m2        *experiment
+	client    bool
+	io        contract.PacketIO
+	directIO  contract.DirectPacketSender
+	directBuf [wire.MaxDatagramSize]byte
+	clock     contract.Clock
+	cc        contract.CongestionControl
 
 	reqQ   chan *request
 	recvQ  chan recvEvent
@@ -272,6 +276,7 @@ type session struct {
 	recordList      []*sendRecord // insertion order for eviction
 	firstActiveRec  int           // lowest recordList index that may still be inflight/writing
 	ops             []*op
+	streamOpCount   int // number of opStream entries in ops (fast O(1) control-op check)
 	earlyACKs       map[uint64]time.Time
 	inflight        int
 	inflightBytes   int
@@ -322,6 +327,10 @@ type session struct {
 	closeErr     error
 	closeCode    uint16
 	closeFrame   bool // send a CLOSE frame on shutdown
+
+	// Reusable scratch slices for batched CC feedback per ACK/loss cycle.
+	ackBatch  []contract.Feedback
+	lossBatch []contract.Feedback
 
 	// Observability for tests and stats; atomic, safe anywhere.
 	statDroppedFrames    atomic.Uint64
@@ -409,10 +418,16 @@ func start(client bool, io contract.PacketIO, clock contract.Clock, m2 bool) *se
 		refusedOpen:      make(map[uint32]struct{}),
 		finished:         make(map[uint32]struct{}),
 	}
+	if d, ok := io.(contract.DirectPacketSender); ok {
+		s.directIO = d
+	}
 	s.version = wire.Version
 	if m2 {
 		p := newRoute(0)
-		s.version = wire.VersionM2
+		if d, ok := io.(contract.DirectPacketSender); ok {
+		s.directIO = d
+	}
+	s.version = wire.VersionM2
 		s.cc = p.cc
 		s.m2 = &experiment{current: p, routes: map[uint16]*route{0: p}, active: []*route{p}, enc: encoder{k: 8, r: 1}}
 		s.m2.used[0] = 1
@@ -629,6 +644,15 @@ func (s *session) dispatchSend(job sendJob) {
 	job.rec = rec
 	s.inFlightWrites++
 	s.pendingSend = rec
+	if s.directIO != nil && !s.sending && s.inFlightWrites == 1 && job.size <= wire.MaxDatagramSize {
+		buf := s.directBuf[:job.size]
+		_, err := wire.EncodeVersion(s.version, buf, job.path, job.pn, job.body)
+		if err == nil {
+			err = s.directIO.SendDirect(contract.Packet{Path: job.path, Bytes: buf})
+		}
+		s.onSendResult(sendResult{rec: rec, err: err})
+		return
+	}
 	select {
 	case s.sendCh <- job:
 	case <-s.ctx.Done():
@@ -814,7 +838,7 @@ func (s *session) onSendResult(res sendResult) {
 	if ackAt, ok := s.earlyACKs[rec.pn]; ok {
 		// The ACK arrived before Send returned (pending early ACK).
 		delete(s.earlyACKs, rec.pn)
-		s.settleAck(rec, ackAt)
+		s.settleAck(rec, ackAt, true, nil)
 	}
 }
 
@@ -883,6 +907,7 @@ func (s *session) shutdown(cause error) {
 		o.release()
 	}
 	s.ops = nil
+	s.streamOpCount = 0
 	s.sendBudgetUsed = 0
 	s.sendSegments = 0
 	for _, st := range s.streams {
@@ -1281,9 +1306,9 @@ func (s *session) handleOpen(req *request) {
 	// the stream joins the send round-robin only after the ACK.
 	s.streams[id] = st
 	s.activeStreams++
-	o := &op{kind: opOpen, streamID: id, seq: s.nextOpSeq, body: &wire.OpenBody{ID: id}}
+	o := &op{kind: opOpen, streamID: id, seq: s.nextOpSeq, opsIdx: -1, body: &wire.OpenBody{ID: id}}
 	s.nextOpSeq++
-	s.ops = append(s.ops, o)
+	s.addOp(o)
 	if s.m2 != nil && s.m2.zeroRTTOpen {
 		// 0-RTT stream open: return immediately so the target header and
 		// first request payload pipeline right behind the OPEN control frame.
@@ -1322,6 +1347,17 @@ func (s *session) handleFrame(ev recvEvent) {
 	}
 	now := s.clock.Now()
 	if frame.Type == wire.TypeACK {
+		if s.m2 != nil {
+			if p := s.m2.routes[frame.Path]; p != nil {
+				p.recordSeen(frame.PN)
+			}
+			if s.ackLastRecvPN == nil {
+				s.ackLastRecvPN = make(map[uint16]uint64)
+			}
+			if frame.PN > s.ackLastRecvPN[frame.Path] {
+				s.ackLastRecvPN[frame.Path] = frame.PN
+			}
+		}
 		s.handleACK(frame.Body.(*wire.ACKBody), now)
 		return
 	}
@@ -1736,7 +1772,7 @@ func (s *session) releaseStream(st *stream) {
 			o.release()
 		}
 	}
-	s.ops = removeDoneOps(s.ops)
+	s.ops, s.streamOpCount = removeDoneOps(s.ops)
 	st.sendOps = nil
 }
 
@@ -1758,14 +1794,29 @@ func (s *session) markFinished(id uint32) {
 	}
 }
 
-func removeDoneOps(ops []*op) []*op {
+func removeDoneOps(ops []*op) ([]*op, int) {
 	out := ops[:0]
+	streamCount := 0
 	for _, o := range ops {
 		if !o.done {
+			o.opsIdx = len(out)
 			out = append(out, o)
+			if o.kind == opStream {
+				streamCount++
+			}
+		} else {
+			o.opsIdx = -1
 		}
 	}
-	return out
+	return out, streamCount
+}
+
+func (s *session) addOp(o *op) {
+	o.opsIdx = len(s.ops)
+	s.ops = append(s.ops, o)
+	if o.kind == opStream {
+		s.streamOpCount++
+	}
 }
 
 func (s *session) sendReset(id uint32, code uint16) {
@@ -1776,7 +1827,7 @@ func (s *session) sendReset(id uint32, code uint16) {
 			o.release()
 		}
 	}
-	s.ops = removeDoneOps(s.ops)
+	s.ops, s.streamOpCount = removeDoneOps(s.ops)
 	pending := 0
 	for _, o := range s.ops {
 		if o.kind == opReset && !o.done {
@@ -1787,9 +1838,9 @@ func (s *session) sendReset(id uint32, code uint16) {
 		s.failConnection(E.New("udpx: too many pending resets"), wire.CloseResourceExhausted)
 		return
 	}
-	o := &op{kind: opReset, streamID: id, seq: s.nextOpSeq, body: &wire.ResetBody{ID: id, Code: code}}
+	o := &op{kind: opReset, streamID: id, seq: s.nextOpSeq, opsIdx: -1, body: &wire.ResetBody{ID: id, Code: code}}
 	s.nextOpSeq++
-	s.ops = append(s.ops, o)
+	s.addOp(o)
 }
 
 // ---- ACK receive ----
@@ -1806,6 +1857,48 @@ func (s *session) handleACK(body *wire.ACKBody, now time.Time) {
 			return
 		}
 	}
+
+	var pathRoute *route
+	var pathCC contract.CongestionControl = s.cc
+	if s.m2 != nil {
+		pathRoute = s.m2.routes[body.Path]
+		if pathRoute != nil {
+			pathCC = pathRoute.cc
+		}
+	}
+	bcc, useBatch := pathCC.(batchCongestionControl)
+	var ackBatchPtr *[]contract.Feedback
+	var lossBatchPtr *[]contract.Feedback
+	if useBatch {
+		s.ackBatch = s.ackBatch[:0]
+		s.lossBatch = s.lossBatch[:0]
+		ackBatchPtr = &s.ackBatch
+		lossBatchPtr = &s.lossBatch
+	}
+
+	// RFC 9002 §5.1: sample RTT at most once per ACK frame, using only the
+	// largest newly acknowledged packet number so delayed/coalesced older
+	// packets in the same ACK frame do not inflate SRTT and RTTVAR.
+	var largestNewlyAckedPN uint64
+	for _, r := range body.Ranges {
+		startIdx := sort.Search(len(s.recordList), func(i int) bool {
+			return s.recordList[i].pn >= r.Lo
+		})
+		for i := startIdx; i < len(s.recordList); i++ {
+			rec := s.recordList[i]
+			if rec.pn > r.Hi {
+				break
+			}
+			if rec.path != body.Path {
+				continue
+			}
+			if rec.inflight && !rec.acked && rec.pn > largestNewlyAckedPN {
+				largestNewlyAckedPN = rec.pn
+			}
+		}
+	}
+
+	var rttSample time.Duration
 	for _, r := range body.Ranges {
 		// Match against local send records via binary search on sorted PN
 		// (never iterate the peer's declared integer span).
@@ -1839,19 +1932,43 @@ func (s *session) handleACK(body *wire.ACKBody, now time.Time) {
 				continue
 			}
 			if rec.inflight {
-				s.settleAck(rec, now)
+				isSample := rec.pn == largestNewlyAckedPN
+				if sample := s.settleAck(rec, now, isSample, ackBatchPtr); isSample && sample > 0 {
+					rttSample = sample
+				}
+				if pathRoute != nil {
+					if rec.pn > pathRoute.maxAckedPN {
+						pathRoute.maxAckedPN = rec.pn
+					}
+					pathRoute.ptoCount = 0
+				}
 			} else if rec.lost && !rec.acked && rec.settled {
 				// Late ACK for a lost copy: settle record/op once.
-				s.settleAck(rec, now)
+				s.settleAck(rec, now, false, nil)
+				if pathRoute != nil {
+					if rec.pn > pathRoute.maxAckedPN {
+						pathRoute.maxAckedPN = rec.pn
+					}
+					pathRoute.ptoCount = 0
+				}
 			}
 		}
 	}
-	s.detectLoss(now)
+	s.detectLoss(now, false, pathRoute, lossBatchPtr)
+	if useBatch && (len(s.ackBatch) > 0 || len(s.lossBatch) > 0) {
+		srtt := s.srtt
+		if pathRoute != nil {
+			srtt = pathRoute.srtt
+		}
+		bcc.OnBatchFeedback(now, rttSample, srtt, s.ackBatch, s.lossBatch)
+		s.ackBatch = s.ackBatch[:0]
+		s.lossBatch = s.lossBatch[:0]
+	}
 }
 
-func (s *session) settleAck(rec *sendRecord, now time.Time) {
+func (s *session) settleAck(rec *sendRecord, now time.Time, sampleRTT bool, batch *[]contract.Feedback) time.Duration {
 	if rec.acked {
-		return
+		return 0
 	}
 	rec.acked = true
 	wasInflight := rec.inflight
@@ -1864,8 +1981,9 @@ func (s *session) settleAck(rec *sendRecord, now time.Time) {
 				rtt = 0
 			}
 			s.removeInflight(rec)
-			if rtt > 0 {
+			if sampleRTT && rtt > 0 {
 				if p := rec.route; p != nil {
+					p.latestRTT = rtt
 					diff := max(p.srtt-rtt, rtt-p.srtt)
 					p.variance = (3*p.variance + diff) / 4
 					p.srtt = (7*p.srtt + rtt) / 8
@@ -1876,13 +1994,22 @@ func (s *session) settleAck(rec *sendRecord, now time.Time) {
 		}
 		if rec.ccTracked {
 			control := rec.isControl()
-			rec.controller(s).OnAck(contract.Feedback{
+			fbRTT := time.Duration(0)
+			if sampleRTT {
+				fbRTT = rtt
+			}
+			fb := contract.Feedback{
 				Packet:  contract.Sent{Path: rec.path, PN: rec.pn, Size: rec.size, At: rec.at, InflightAfter: s.inflight, Control: control},
 				Now:     now,
-				RTT:     rtt,
+				RTT:     fbRTT,
 				SRTT:    rec.rtt(s),
 				Control: control,
-			})
+			}
+			if batch != nil {
+				*batch = append(*batch, fb)
+			} else {
+				rec.controller(s).OnAck(fb)
+			}
 		}
 	}
 	if s.quality != nil {
@@ -1895,7 +2022,7 @@ func (s *session) settleAck(rec *sendRecord, now time.Time) {
 		s.lastPeerProgress = now
 	}
 	if o == nil || o.done || o.transient {
-		return
+		return rtt
 	}
 	// A late ACK for an already-lost copy still completes the operation
 	// once; inflight and CC were settled at loss time.
@@ -1921,6 +2048,7 @@ func (s *session) settleAck(rec *sendRecord, now time.Time) {
 		s.removeOp(o)
 		delete(s.refusedOpen, o.streamID)
 	}
+	return rtt
 }
 
 func (s *session) snapshotQuality() QualityReport {
@@ -2019,11 +2147,30 @@ func (s *session) completeStreamOp(o *op) {
 }
 
 func (s *session) removeOp(o *op) {
-	for i, x := range s.ops {
-		if x == o {
-			s.ops = append(s.ops[:i], s.ops[i+1:]...)
+	idx := o.opsIdx
+	if idx < 0 || idx >= len(s.ops) || s.ops[idx] != o {
+		idx = -1
+		for i, x := range s.ops {
+			if x == o {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
 			return
 		}
+	}
+	last := len(s.ops) - 1
+	if idx != last {
+		moved := s.ops[last]
+		s.ops[idx] = moved
+		moved.opsIdx = idx
+	}
+	s.ops[last] = nil
+	s.ops = s.ops[:last]
+	o.opsIdx = -1
+	if o.kind == opStream && s.streamOpCount > 0 {
+		s.streamOpCount--
 	}
 }
 
@@ -2037,16 +2184,33 @@ func (s *session) maybeReleaseStream(st *stream) {
 	}
 }
 
-// detectLoss marks inflight records lost by the three-later-ACKed rule or
-// the RTO clamp, settles them once, and schedules retransmission.
-func (s *session) detectLoss(now time.Time) {
+// detectLoss marks inflight records lost by the three-later-ACKed packet
+// threshold, RFC 9002 time threshold (when a newer packet on the same path was
+// acknowledged), or the RTO clamp, settles them once, and schedules retransmit.
+func (s *session) detectLoss(now time.Time, fromTimer bool, batchRoute *route, lossBatch *[]contract.Feedback) {
 	if s.inflight == 0 {
 		return
 	}
 	s.advanceFirstActiveRec()
+	var timedOutSingle bool
 	// Single-path fast path: zero heap allocations.
 	if s.m2 == nil || len(s.m2.routes) <= 1 {
 		newer := 0
+		var r *route
+		if s.m2 != nil {
+			r = s.m2.current
+		}
+		var localBatch []contract.Feedback
+		var bcc batchCongestionControl
+		if lossBatch == nil && r != nil {
+			if b, ok := r.cc.(batchCongestionControl); ok {
+				bcc = b
+				s.lossBatch = s.lossBatch[:0]
+				localBatch = s.lossBatch
+				lossBatch = &localBatch
+				batchRoute = r
+			}
+		}
 		for i := len(s.recordList) - 1; i >= s.firstActiveRec; i-- {
 			rec := s.recordList[i]
 			if rec.acked {
@@ -2056,14 +2220,34 @@ func (s *session) detectLoss(now time.Time) {
 			if !rec.inflight || rec.lost || rec.settled {
 				continue
 			}
-			if newer >= 3 || (!rec.writing && now.Sub(rec.at) >= s.pathRTO(rec.route)) {
-				s.settleLoss(rec, now)
+			elapsed := now.Sub(rec.at)
+			rto := s.pathRTO(rec.route)
+			isTimeFast := !rec.writing && rec.route != nil && rec.pn < rec.route.maxAckedPN && elapsed >= s.pathLossDelay(rec.route)
+			isTimeout := !rec.writing && elapsed >= rto
+			if newer >= 3 || isTimeFast || isTimeout {
+				isFast := newer >= 3 || (isTimeFast && !isTimeout)
+				if isTimeout && !isFast {
+					timedOutSingle = true
+				}
+				var targetBatch *[]contract.Feedback
+				if lossBatch != nil && rec.route == batchRoute {
+					targetBatch = lossBatch
+				}
+				s.settleLoss(rec, now, isFast, targetBatch)
 			}
+		}
+		if fromTimer && timedOutSingle && r != nil && r.ptoCount < 3 {
+			r.ptoCount++
+		}
+		if bcc != nil && len(localBatch) > 0 {
+			bcc.OnBatchFeedback(now, 0, r.srtt, nil, localBatch)
+			s.lossBatch = localBatch[:0]
 		}
 		return
 	}
 	// Multi-path: count newer ACKs once per path instead of rescanning.
 	newer := make(map[uint16]int, len(s.m2.routes))
+	var timedOutPaths map[uint16]struct{}
 	for i := len(s.recordList) - 1; i >= s.firstActiveRec; i-- {
 		rec := s.recordList[i]
 		if rec.acked {
@@ -2073,30 +2257,59 @@ func (s *session) detectLoss(now time.Time) {
 		if !rec.inflight || rec.lost || rec.settled {
 			continue
 		}
-		if newer[rec.path] >= 3 || (!rec.writing && now.Sub(rec.at) >= s.pathRTO(rec.route)) {
-			s.settleLoss(rec, now)
+		elapsed := now.Sub(rec.at)
+		rto := s.pathRTO(rec.route)
+		isTimeFast := !rec.writing && rec.route != nil && rec.pn < rec.route.maxAckedPN && elapsed >= s.pathLossDelay(rec.route)
+		isTimeout := !rec.writing && elapsed >= rto
+		if newer[rec.path] >= 3 || isTimeFast || isTimeout {
+			isFast := newer[rec.path] >= 3 || (isTimeFast && !isTimeout)
+			if isTimeout && !isFast && fromTimer {
+				if timedOutPaths == nil {
+					timedOutPaths = make(map[uint16]struct{})
+				}
+				timedOutPaths[rec.path] = struct{}{}
+			}
+			var targetBatch *[]contract.Feedback
+			if lossBatch != nil && rec.route == batchRoute {
+				targetBatch = lossBatch
+			}
+			s.settleLoss(rec, now, isFast, targetBatch)
+		}
+	}
+	for pid := range timedOutPaths {
+		if p := s.m2.routes[pid]; p != nil && p.ptoCount < 3 {
+			p.ptoCount++
 		}
 	}
 }
 
-func (s *session) settleLoss(rec *sendRecord, now time.Time) {
+func (s *session) settleLoss(rec *sendRecord, now time.Time, isFast bool, batch *[]contract.Feedback) {
 	rec.lost = true
 	rec.settled = true
 	wasInflight := rec.inflight
 	s.removeInflight(rec)
-	if s.quality != nil && rec.qTracked && !rec.qSettled && now.Sub(rec.at) >= s.pathRTO(rec.route) {
+	if s.quality != nil && rec.qTracked && !rec.qSettled && !isFast && now.Sub(rec.at) >= s.pathRTO(rec.route) {
 		s.quality.onTimeout(rec, now)
 	}
-	if s.observe != nil && now.Sub(rec.at) < s.pathRTO(rec.route) {
+	if s.observe != nil && isFast {
 		s.observe.onFastLoss(rec.path)
 	}
 	if rec.ccTracked {
-		rec.controller(s).OnLoss(contract.Feedback{
-			Packet:  contract.Sent{Path: rec.path, PN: rec.pn, Size: rec.size, At: rec.at, InflightAfter: s.inflight, Control: rec.isControl()},
+		// FEC parity shards are redundant protection frames; losing a parity
+		// shard must release inflight bytes without penalizing BBR as a
+		// congestion loss on top of any lost data shards.
+		lossControl := rec.isControl() || rec.fecParity
+		fb := contract.Feedback{
+			Packet:  contract.Sent{Path: rec.path, PN: rec.pn, Size: rec.size, At: rec.at, InflightAfter: s.inflight, Control: lossControl},
 			Now:     now,
 			SRTT:    rec.rtt(s),
-			Control: rec.isControl(),
-		})
+			Control: lossControl,
+		}
+		if batch != nil {
+			*batch = append(*batch, fb)
+		} else {
+			rec.controller(s).OnLoss(fb)
+		}
 	}
 	_ = wasInflight
 	o := rec.op

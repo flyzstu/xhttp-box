@@ -21,12 +21,22 @@ func TestM2DelayedACKCoalescing(t *testing.T) {
 	require.NoError(t, e.server.SetCC("brutal"))
 	cs, ss := e.openPair(t)
 
-	// Send 64 ordered stream chunks (~72 KiB). With ackCoalesceThreshold=4,
-	// the server should send far fewer ACKs than received data frames.
+	// Send 64 ordered stream chunks (~72 KiB). With ackCoalesceThreshold=2,
+	// ordered bursts arriving within ackCoalesceDelay (3ms) should coalesce ACKs.
 	payload := pattern(1137 * 64)
 	_, err := cs.Write(payload)
 	require.NoError(t, err)
-	got := e.readN(t, ss, len(payload))
+	readCh := make(chan []byte, 1)
+	go func() { readCh <- readAll(t, ss, len(payload)) }()
+	var got []byte
+	e.pump(t, "read ordered burst", func() bool {
+		select {
+		case got = <-readCh:
+			return true
+		default:
+			return false
+		}
+	}, 100*time.Microsecond, 20000)
 	require.True(t, bytes.Equal(payload, got))
 
 	// Wait for the trailing delayed ACK (3ms) to flush and settle all inflight packets.
@@ -144,6 +154,68 @@ func BenchmarkM2StreamThroughput(b *testing.B) {
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			a, peer := newChanPipePair()
+			clk := realBenchClock{}
+			c := NewM2(true, a, clk).(*session)
+			s := NewM2(false, peer, clk).(*session)
+			defer c.Close()
+			defer s.Close()
+			require.NoError(b, c.SetFEC(tc.k, tc.r))
+			require.NoError(b, s.SetFEC(tc.k, tc.r))
+			require.NoError(b, c.SetCC("brutal"))
+			require.NoError(b, s.SetCC("brutal"))
+
+			csCh := make(chan contract.Stream, 1)
+			go func() {
+				st, err := c.OpenStream(context.Background())
+				if err == nil {
+					csCh <- st
+				}
+			}()
+			ss, err := s.AcceptStream(context.Background())
+			require.NoError(b, err)
+			cs := <-csCh
+
+			const chunk = 64 * 1024
+			src := bytes.Repeat([]byte{0x5a}, chunk)
+			dst := make([]byte, chunk)
+			b.SetBytes(chunk)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				errCh := make(chan error, 1)
+				go func() {
+					_, werr := cs.Write(src)
+					errCh <- werr
+				}()
+				_, rerr := io.ReadFull(ss, dst)
+				require.NoError(b, rerr)
+				require.NoError(b, <-errCh)
+			}
+			b.StopTimer()
+		})
+	}
+}
+
+type directChanPipeIO struct {
+	*chanPipeIO
+}
+
+func (c *directChanPipeIO) SendDirect(pkt contract.Packet) error {
+	return c.Send(context.Background(), pkt)
+}
+
+func BenchmarkM2DirectStreamThroughput(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		k, r byte
+	}{
+		{name: "fec_off", k: 0, r: 0},
+		{name: "fec_8x1", k: 8, r: 1},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			aBase, peerBase := newChanPipePair()
+			a := &directChanPipeIO{aBase}
+			peer := &directChanPipeIO{peerBase}
 			clk := realBenchClock{}
 			c := NewM2(true, a, clk).(*session)
 			s := NewM2(false, peer, clk).(*session)

@@ -96,6 +96,14 @@ type bbrQuicheHeapEntry struct {
 // All accounting is path-local. Control frames pass through the pacer and
 // congestion window but their acknowledgments are neutered in the bandwidth
 // sampler so they cannot become bandwidth samples or shrink the window.
+// batchCongestionControl is an optional fast path for congestion controllers
+// (such as bbrQuiche) that benefit from receiving all acked and lost packets
+// from a single ACK/loss processing cycle in one batched congestion event,
+// matching QUIC / RFC 9002 semantics and avoiding per-packet slice allocations.
+type batchCongestionControl interface {
+	OnBatchFeedback(now time.Time, rttSample, srtt time.Duration, acked, lost []contract.Feedback)
+}
+
 type bbrQuiche struct {
 	sender   bbrQuicheSender
 	rtt      quicheRTTStats
@@ -119,6 +127,12 @@ type bbrQuiche struct {
 	// map value carries the heap index.
 	heap []bbrQuicheHeapEntry
 
+	// Reusable scratch buffers to keep OnAck/OnLoss/OnBatchFeedback zero-alloc.
+	ackBuf     []quiccongestion.AckedPacketInfo
+	lossBuf    []quiccongestion.LostPacketInfo
+	singleAck  [1]quiccongestion.AckedPacketInfo
+	singleLoss [1]quiccongestion.LostPacketInfo
+
 	lastActivity time.Time
 	idleMarked   bool
 	nextSenderPN uint64
@@ -136,7 +150,10 @@ func newBBRQuiche() *bbrQuiche {
 	return a
 }
 
-var _ contract.CongestionControl = (*bbrQuiche)(nil)
+var (
+	_ contract.CongestionControl = (*bbrQuiche)(nil)
+	_ batchCongestionControl     = (*bbrQuiche)(nil)
+)
 
 // mono maps a contract clock reading onto a monotonic timeline aligned with
 // the sender. The origin is taken from the first observed event so manual
@@ -355,12 +372,13 @@ func (a *bbrQuiche) OnAck(f contract.Feedback) {
 		now = p.sent
 	}
 	prior := quiccongestion.ByteCount(a.dataInflight + p.size)
-	a.sender.OnCongestionEventEx(prior, now, []quiccongestion.AckedPacketInfo{{
+	a.singleAck[0] = quiccongestion.AckedPacketInfo{
 		PacketNumber: quiccongestion.PacketNumber(p.senderPN),
 		BytesAcked:   quiccongestion.ByteCount(p.size),
 		ReceivedTime: now,
 		SentTime:     p.sent,
-	}}, nil)
+	}
+	a.sender.OnCongestionEventEx(prior, now, a.singleAck[:], nil)
 	a.notifyLeastUnacked()
 }
 
@@ -373,7 +391,7 @@ func (a *bbrQuiche) OnLoss(f contract.Feedback) {
 	if f.SRTT > 0 && a.rtt.smoothedRTT == 0 {
 		a.rtt.smoothedRTT = f.SRTT
 	}
-	if p.control {
+	if p.control || f.Control {
 		a.sender.OnPacketNeutered(quiccongestion.PacketNumber(p.senderPN))
 		a.notifyLeastUnacked()
 		return
@@ -383,9 +401,72 @@ func (a *bbrQuiche) OnLoss(f contract.Feedback) {
 		now = p.sent
 	}
 	prior := quiccongestion.ByteCount(a.dataInflight + p.size)
-	a.sender.OnCongestionEventEx(prior, now, nil, []quiccongestion.LostPacketInfo{{
+	a.singleLoss[0] = quiccongestion.LostPacketInfo{
 		PacketNumber: quiccongestion.PacketNumber(p.senderPN),
 		BytesLost:    quiccongestion.ByteCount(p.size),
-	}})
+	}
+	a.sender.OnCongestionEventEx(prior, now, nil, a.singleLoss[:])
+	a.notifyLeastUnacked()
+}
+
+func (a *bbrQuiche) OnBatchFeedback(now time.Time, rttSample, srtt time.Duration, acked, lost []contract.Feedback) {
+	if len(acked) == 0 && len(lost) == 0 {
+		return
+	}
+	a.lastActivity = now
+	if rttSample > 0 {
+		a.rtt.UpdateRTT(rttSample, 0)
+	}
+	if srtt > 0 && a.rtt.smoothedRTT == 0 {
+		a.rtt.smoothedRTT = srtt
+	}
+	prior := quiccongestion.ByteCount(a.dataInflight)
+	nowMono := a.mono(now)
+	a.ackBuf = a.ackBuf[:0]
+	a.lossBuf = a.lossBuf[:0]
+	settledAny := false
+
+	for i := range acked {
+		p, ok := a.settle(acked[i].Packet.PN)
+		if !ok {
+			continue
+		}
+		settledAny = true
+		if p.control {
+			a.sender.OnPacketNeutered(quiccongestion.PacketNumber(p.senderPN))
+			continue
+		}
+		eventNow := nowMono
+		if eventNow < p.sent {
+			eventNow = p.sent
+		}
+		a.ackBuf = append(a.ackBuf, quiccongestion.AckedPacketInfo{
+			PacketNumber: quiccongestion.PacketNumber(p.senderPN),
+			BytesAcked:   quiccongestion.ByteCount(p.size),
+			ReceivedTime: eventNow,
+			SentTime:     p.sent,
+		})
+	}
+	for i := range lost {
+		p, ok := a.settle(lost[i].Packet.PN)
+		if !ok {
+			continue
+		}
+		settledAny = true
+		if p.control || lost[i].Control {
+			a.sender.OnPacketNeutered(quiccongestion.PacketNumber(p.senderPN))
+			continue
+		}
+		a.lossBuf = append(a.lossBuf, quiccongestion.LostPacketInfo{
+			PacketNumber: quiccongestion.PacketNumber(p.senderPN),
+			BytesLost:    quiccongestion.ByteCount(p.size),
+		})
+	}
+	if !settledAny {
+		return
+	}
+	if len(a.ackBuf) > 0 || len(a.lossBuf) > 0 {
+		a.sender.OnCongestionEventEx(prior, nowMono, a.ackBuf, a.lossBuf)
+	}
 	a.notifyLeastUnacked()
 }

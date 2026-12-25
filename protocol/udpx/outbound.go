@@ -764,6 +764,7 @@ func (c *client) connect(ctx context.Context, alpn string) (*quic.Conn, session.
 		q.CloseWithError(1, "setup failed")
 		return nil, nil, err
 	}
+	_ = tr.SetZeroRTTOpen(true)
 	if err = configureSession(tr, c.sessionConfig()); err != nil {
 		_ = tr.Close()
 		q.CloseWithError(1, "setup failed")

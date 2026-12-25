@@ -72,3 +72,28 @@ func TestBrutalPacingRate(t *testing.T) {
 		t.Fatalf("1s paced bytes = %d, want ~1,187,500", totalBytes)
 	}
 }
+
+func TestBrutalInflightByteWindowAndLossCompensation(t *testing.T) {
+	b := newBrutal(10) // 1,250,000 B/s
+	now := time.Unix(2000, 0)
+
+	// Fill byte window via OnSent (passing packet count 0 as session does).
+	for b.inflightBytes+1200 <= brutalWindowBytes {
+		b.OnSent(contract.Sent{At: now, Size: 1200})
+	}
+	if ok, wait := b.Allow(now.Add(time.Second), 1200, 0); ok || wait != 0 {
+		t.Fatalf("expected byte window block, got (%v, %v)", ok, wait)
+	}
+
+	// Settle 20% loss (16 acked, 4 lost) -> effective rate should boost to 1.25x.
+	for i := 0; i < 16; i++ {
+		b.OnAck(contract.Feedback{Packet: contract.Sent{Size: 1200}, Now: now})
+	}
+	for i := 0; i < 4; i++ {
+		b.OnLoss(contract.Feedback{Packet: contract.Sent{Size: 1200}, Now: now})
+	}
+	rate, ok := b.RateBytesPerSecond()
+	if !ok || rate < 1_550_000 || rate > 1_570_000 {
+		t.Fatalf("compensated rate = (%d, %v), want ~1,562,500 (1.25x)", rate, ok)
+	}
+}

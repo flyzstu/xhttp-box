@@ -22,10 +22,14 @@ type PathEvent struct {
 }
 type route struct {
 	recent         []wire.Range // descending, non-overlapping, non-adjacent, <= wire.MaxACKRanges
+	seen           []wire.Range // includes received ACK-only PNs so they don't look like loss gaps
 	id             uint16
 	generation     uint64
 	cc             contract.CongestionControl
 	srtt, variance time.Duration
+	latestRTT      time.Duration
+	maxAckedPN     uint64
+	ptoCount       uint32
 	decoder        decoder
 	outstanding    int
 	retired        bool
@@ -275,7 +279,7 @@ func (s *session) seal() error {
 		return ErrBusy
 	}
 	if id, n, ok := m.enc.Abandon(); ok {
-		s.ops = append(s.ops, &op{kind: opAbandon, seq: s.nextOpSeq, body: &wire.Abandon{Group: id, Used: n}})
+		s.addOp(&op{kind: opAbandon, seq: s.nextOpSeq, opsIdx: -1, body: &wire.Abandon{Group: id, Used: n}})
 		s.nextOpSeq++
 	}
 	return nil
@@ -346,7 +350,26 @@ func (s *session) pathRTO(p *route) time.Duration {
 		return s.rto()
 	}
 	margin := max(4*p.variance, rtoMinMargin)
-	return min(maxRTO, max(minRTO, p.srtt+margin+ackCoalesceDelay))
+	base := max(minRTO, p.srtt+margin+ackCoalesceDelay)
+	if p.ptoCount > 0 {
+		shift := min(p.ptoCount, uint32(3))
+		base <<= shift
+	}
+	return min(maxRTO, base)
+}
+
+// pathLossDelay returns the RFC 9002 §6.1.2 time-threshold loss delay with
+// ACK coalescing allowance and a 10ms floor so low-RTT links do not trigger
+// spurious fast-loss before the peer's delayed ACK fires.
+func (s *session) pathLossDelay(p *route) time.Duration {
+	const minLossDelay = 10 * time.Millisecond
+	if p == nil {
+		d := s.srtt + s.srtt/8 + ackCoalesceDelay
+		return max(d, minLossDelay)
+	}
+	ref := max(p.srtt, p.latestRTT)
+	d := ref + ref/8 + ackCoalesceDelay
+	return max(d, minLossDelay)
 }
 
 func (s *session) activeID() uint16 {
@@ -419,32 +442,27 @@ const (
 	maxRecentACKSpan   = 128
 )
 
-func (p *route) recordRecv(pn uint64) {
+func insertRange(rs []wire.Range, pn uint64) []wire.Range {
 	if pn == 0 {
-		return
+		return rs
 	}
-	rs := p.recent
 	// Fast path: pn extends the highest range (most common ordered arrival).
 	if len(rs) > 0 {
 		if pn == rs[0].Hi+1 {
 			rs[0].Hi = pn
-			p.trimRecent()
-			return
+			return trimRanges(rs)
 		}
 		if pn >= rs[0].Lo && pn <= rs[0].Hi {
-			return
+			return rs
 		}
 		if pn > rs[0].Hi+1 {
 			rs = append(rs, wire.Range{})
 			copy(rs[1:], rs)
 			rs[0] = wire.Range{Lo: pn, Hi: pn}
-			p.recent = rs
-			p.trimRecent()
-			return
+			return trimRanges(rs)
 		}
 	} else {
-		p.recent = append(p.recent, wire.Range{Lo: pn, Hi: pn})
-		return
+		return append(rs, wire.Range{Lo: pn, Hi: pn})
 	}
 	// General path: find insertion point in descending order and merge adjacent.
 	i := 0
@@ -452,7 +470,7 @@ func (p *route) recordRecv(pn uint64) {
 		i++
 	}
 	if i < len(rs) && pn >= rs[i].Lo && pn <= rs[i].Hi {
-		return
+		return rs
 	}
 	// Check merge with rs[i-1] (higher) and rs[i] (lower).
 	mergeHigh := i > 0 && pn+1 == rs[i-1].Lo
@@ -470,17 +488,12 @@ func (p *route) recordRecv(pn uint64) {
 		copy(rs[i+1:], rs[i:])
 		rs[i] = wire.Range{Lo: pn, Hi: pn}
 	}
-	p.recent = rs
-	p.trimRecent()
+	return trimRanges(rs)
 }
 
-// trimRecent bounds ACK ranges to at most maxRecentACKRanges intervals within
-// maxRecentACKSpan PNs of the highest received PN so ACK frames stay tiny and
-// handleACK only inspects recent send records.
-func (p *route) trimRecent() {
-	rs := p.recent
+func trimRanges(rs []wire.Range) []wire.Range {
 	if len(rs) == 0 {
-		return
+		return rs
 	}
 	if len(rs) > maxRecentACKRanges {
 		rs = rs[:maxRecentACKRanges]
@@ -501,11 +514,23 @@ func (p *route) trimRecent() {
 		}
 		rs = rs[:keep]
 	}
-	p.recent = rs
+	return rs
+}
+
+func (p *route) recordRecv(pn uint64) {
+	p.recent = insertRange(p.recent, pn)
+	p.seen = insertRange(p.seen, pn)
+}
+
+// recordSeen records an unacknowledged received frame (such as ACK-only) so
+// its PN does not create a false gap in delayed-ACK coalescing, while keeping
+// p.recent strictly limited to positive acknowledgments.
+func (p *route) recordSeen(pn uint64) {
+	p.seen = insertRange(p.seen, pn)
 }
 
 func (p *route) hasGap() bool {
-	return len(p.recent) > 1
+	return len(p.seen) > 1
 }
 
 // Repeat recent positive acknowledgments on the same path. Never infer

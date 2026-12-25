@@ -6,6 +6,7 @@ import (
 	"context"
 	"io"
 	"math"
+	"math/bits"
 	"net"
 	"os"
 	"sync"
@@ -52,6 +53,7 @@ type stream struct {
 
 	consumed           uint64
 	published          uint64 // last advertised exclusive limit
+	recvWindow         uint64 // current receive window size (>= initialCredit)
 	lastCreditConsumed uint64
 	maxDataOp          *op
 	readWaiters        []*request
@@ -102,6 +104,88 @@ func (p *recvPage) clear(i int) {
 	}
 }
 
+var recvPagePool = sync.Pool{
+	New: func() any {
+		return new(recvPage)
+	},
+}
+
+func acquireRecvPage() *recvPage {
+	return recvPagePool.Get().(*recvPage)
+}
+
+func releaseRecvPage(p *recvPage) {
+	if p.bits != 0 {
+		p.valid = [recvPageSize / 64]uint64{}
+		p.bits = 0
+	}
+	recvPagePool.Put(p)
+}
+
+func wordRangeMask(lo, hi int) uint64 {
+	if hi-lo >= 64 {
+		return ^uint64(0)
+	}
+	return ((uint64(1) << uint(hi-lo)) - 1) << uint(lo)
+}
+
+func (p *recvPage) hasAnyValid(start, end int) bool {
+	if p.bits == 0 {
+		return false
+	}
+	for pos := start; pos < end; {
+		w := pos >> 6
+		lo := pos & 63
+		hi := min(64, lo+(end-pos))
+		if p.valid[w]&wordRangeMask(lo, hi) != 0 {
+			return true
+		}
+		pos += hi - lo
+	}
+	return false
+}
+
+func (p *recvPage) markRangeFresh(start, end int) {
+	for pos := start; pos < end; {
+		w := pos >> 6
+		lo := pos & 63
+		hi := min(64, lo+(end-pos))
+		p.valid[w] |= wordRangeMask(lo, hi)
+		pos += hi - lo
+	}
+	p.bits += end - start
+}
+
+func (p *recvPage) clearRangeValid(start, end int) {
+	for pos := start; pos < end; {
+		w := pos >> 6
+		lo := pos & 63
+		hi := min(64, lo+(end-pos))
+		p.valid[w] &^= wordRangeMask(lo, hi)
+		pos += hi - lo
+	}
+	p.bits -= end - start
+}
+
+func (p *recvPage) contiguousValidLen(start, maxLen int) int {
+	limit := min(recvPageSize, start+maxLen)
+	pos := start
+	for pos < limit {
+		w := pos >> 6
+		bit := pos & 63
+		shifted := p.valid[w] >> uint(bit)
+		run := bits.TrailingZeros64(^shifted)
+		rem := min(64-bit, limit-pos)
+		if run >= rem {
+			pos += rem
+			continue
+		}
+		pos += run
+		break
+	}
+	return pos - start
+}
+
 func newStream(s *session, id uint32, client bool) *stream {
 	return &stream{
 		s:          s,
@@ -109,9 +193,17 @@ func newStream(s *session, id uint32, client bool) *stream {
 		client:     client,
 		sendLimit:  initialCredit,
 		published:  initialCredit,
+		recvWindow: initialCredit,
 		recvPages:  make(map[uint64]*recvPage),
 		deadlineCh: make(chan struct{}),
 	}
+}
+
+func (st *stream) maxRecvCap() int {
+	if st.s.m2 == nil {
+		return maxStreamRecv
+	}
+	return max(maxStreamRecv, int(st.recvWindow))
 }
 
 var _ contract.Stream = (*stream)(nil)
@@ -710,7 +802,7 @@ func (st *stream) buffer(off uint64, payload []byte) bool {
 		idx := (off + uint64(i)) / recvPageSize
 		inPage := int((off + uint64(i)) % recvPageSize)
 		n := min(len(payload)-i, recvPageSize-inPage)
-		if p := st.recvPages[idx]; p != nil {
+		if p := st.recvPages[idx]; p != nil && p.hasAnyValid(inPage, inPage+n) {
 			for j := range n {
 				if p.validAt(inPage + j) {
 					if p.data[inPage+j] != payload[i+j] {
@@ -726,7 +818,7 @@ func (st *stream) buffer(off uint64, payload []byte) bool {
 		}
 		i += n
 	}
-	if st.recvBytes+newBytes > maxStreamRecv || st.s.connRecvBytes+newBytes > maxConnRecv {
+	if st.recvBytes+newBytes > st.maxRecvCap() || st.s.connRecvBytes+newBytes > maxConnRecv {
 		return false
 	}
 	for i := 0; i < len(payload); {
@@ -735,14 +827,19 @@ func (st *stream) buffer(off uint64, payload []byte) bool {
 		n := min(len(payload)-i, recvPageSize-inPage)
 		p := st.recvPages[idx]
 		if p == nil {
-			p = &recvPage{}
+			p = acquireRecvPage()
 			st.recvPages[idx] = p
 		}
-		for j := range n {
-			if !p.validAt(inPage + j) {
-				p.mark(inPage + j)
+		if !p.hasAnyValid(inPage, inPage+n) {
+			copy(p.data[inPage:inPage+n], payload[i:i+n])
+			p.markRangeFresh(inPage, inPage+n)
+		} else {
+			for j := range n {
+				if !p.validAt(inPage + j) {
+					p.mark(inPage + j)
+					p.data[inPage+j] = payload[i+j]
+				}
 			}
-			p.data[inPage+j] = payload[i+j]
 		}
 		i += n
 	}
@@ -770,16 +867,17 @@ func (st *stream) fill(dst []byte) int {
 			break
 		}
 		inPage := int(off % recvPageSize)
-		copied := 0
-		for inPage+copied < recvPageSize && n+copied < len(dst) && p.validAt(inPage+copied) {
-			dst[n+copied] = p.data[inPage+copied]
-			p.clear(inPage + copied)
-			copied++
+		copied := p.contiguousValidLen(inPage, len(dst)-n)
+		if copied == 0 {
+			break
 		}
+		copy(dst[n:n+copied], p.data[inPage:inPage+copied])
+		p.clearRangeValid(inPage, inPage+copied)
 		n += copied
 		off += uint64(copied)
 		if p.bits == 0 {
 			delete(st.recvPages, idx)
+			releaseRecvPage(p)
 		}
 		if inPage+copied < recvPageSize {
 			break // gap: the contiguous run ends inside this page
@@ -788,7 +886,29 @@ func (st *stream) fill(dst []byte) int {
 	return n
 }
 
-// publishCredit advertises consumed+initialCredit when the read side has
+// targetRecvWindow computes the receive window to advertise in MAX_DATA.
+// M1 keeps the fixed initialCredit window; M2 smoothly auto-tunes up to
+// maxM2StreamRecv (4 MiB) for high-BDP flows while respecting connection
+// memory headroom.
+func (st *stream) targetRecvWindow() uint64 {
+	win := st.recvWindow
+	if win < initialCredit {
+		win = initialCredit
+	}
+	if st.s.m2 == nil {
+		return initialCredit
+	}
+	if st.s.connRecvBytes >= maxConnRecv/2 {
+		return win
+	}
+	if st.consumed >= 2*win && win < maxM2StreamRecv {
+		win = min(win*2, uint64(maxM2StreamRecv))
+		st.recvWindow = win
+	}
+	return win
+}
+
+// publishCredit advertises consumed+targetRecvWindow when the read side has
 // consumed a credit step, or when it drained the buffer with credit spent
 // (read-empty case). readEmpty is set on the read-empty path.
 func (st *stream) publishCredit(readEmpty bool) {
@@ -798,11 +918,12 @@ func (st *stream) publishCredit(readEmpty bool) {
 	if st.consumed-st.lastCreditConsumed < creditStep && !(readEmpty && st.recvBytes == 0 && st.consumed > st.lastCreditConsumed) {
 		return
 	}
-	if st.consumed > math.MaxUint64-initialCredit {
+	win := st.targetRecvWindow()
+	if st.consumed > math.MaxUint64-win {
 		st.s.abortStream(st, wire.ResetProtocolError)
 		return
 	}
-	target := st.consumed + initialCredit
+	target := st.consumed + win
 	if target <= st.published {
 		return
 	}
@@ -820,9 +941,9 @@ func (st *stream) publishCredit(readEmpty bool) {
 			st.s.removeOp(old)
 		}
 	}
-	o := &op{kind: opMaxData, streamID: st.id, seq: st.s.nextOpSeq, body: &wire.MaxDataBody{ID: st.id, Limit: target}}
+	o := &op{kind: opMaxData, streamID: st.id, seq: st.s.nextOpSeq, opsIdx: -1, body: &wire.MaxDataBody{ID: st.id, Limit: target}}
 	st.s.nextOpSeq++
-	st.s.ops = append(st.s.ops, o)
+	st.s.addOp(o)
 	st.maxDataOp = o
 	st.published = target
 	st.lastCreditConsumed = st.consumed
@@ -901,6 +1022,9 @@ func (st *stream) failAll(err error) {
 	if st.closeWriteReq != nil {
 		st.closeWriteReq.respond(err)
 		st.closeWriteReq = nil
+	}
+	for _, p := range st.recvPages {
+		releaseRecvPage(p)
 	}
 	st.recvPages = nil
 	st.recvBytes = 0

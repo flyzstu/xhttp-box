@@ -41,7 +41,10 @@ func (e *encoder) Cancel() { e.staged = nil }
 func (e *encoder) Abandon() (uint64, byte, bool) {
 	g, n := e.group, len(e.data)
 	e.group = 0
-	e.data = nil
+	for i := range e.data {
+		e.data[i] = nil
+	}
+	e.data = e.data[:0]
 	e.Cancel()
 	return g, byte(n), n > 0
 }

@@ -195,6 +195,10 @@ func (l *fakeTCPClientLink) Send(ctx context.Context, p contract.Packet) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	return l.SendDirect(p)
+}
+
+func (l *fakeTCPClientLink) SendDirect(p contract.Packet) error {
 	if len(p.Bytes) > wire.MaxDatagramSize {
 		return net.ErrClosed
 	}
@@ -266,6 +270,10 @@ func (l *fakeTCPServerLink) Send(ctx context.Context, p contract.Packet) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	return l.SendDirect(p)
+}
+
+func (l *fakeTCPServerLink) SendDirect(p contract.Packet) error {
 	if len(p.Bytes) > wire.MaxDatagramSize {
 		return net.ErrClosed
 	}

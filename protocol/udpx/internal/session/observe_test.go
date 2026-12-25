@@ -59,8 +59,8 @@ func TestObserveSnapshotCoverage(t *testing.T) {
 		require.Positive(t, mid.Stats.InflightBytes)
 		require.Positive(t, mid.Stats.Cwnd)
 		e.pump(t, "server buffered", func() bool {
-			return e.server.Stats().ConnRecvBytes > 0
-		}, time.Millisecond, 1000)
+			return e.server.Stats().ConnRecvBytes >= len(payload)
+		}, time.Millisecond, 2000)
 		require.Positive(t, e.server.Stats().ConnRecvBytes,
 			"payload must be buffered before the app reads it")
 		require.Equal(t, payload, e.readN(t, ss, len(payload)))
@@ -167,6 +167,9 @@ func TestObserveResetAndIdempotentFlush(t *testing.T) {
 	_, err := cs.Write(payload)
 	require.NoError(t, err)
 	require.Equal(t, payload, e.readN(t, ss, len(payload)))
+	e.pump(t, "drain first batch", func() bool {
+		return e.client.Stats().Inflight == 0 && e.client.Observe().Send.ParitySends > 0
+	}, time.Millisecond, 1000)
 
 	first := e.client.Observe()
 	require.True(t, first.Enabled)
@@ -199,6 +202,9 @@ func TestObserveResetAndIdempotentFlush(t *testing.T) {
 	_, err = cs.Write(payload)
 	require.NoError(t, err)
 	require.Equal(t, payload, e.readN(t, ss, len(payload)))
+	e.pump(t, "drain second batch", func() bool {
+		return e.client.Stats().Inflight == 0 && e.client.Observe().Send.ParitySends > 0
+	}, time.Millisecond, 1000)
 	c := e.client.Observe()
 	require.Positive(t, c.Send.OriginalSends)
 	require.NoError(t, e.client.SetObserve(true))

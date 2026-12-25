@@ -40,6 +40,7 @@ type op struct {
 	kind     opKind
 	streamID uint32
 	seq      uint64 // creation order, control priority tiebreak
+	opsIdx   int    // index inside session.ops for O(1) removal (-1 if unindexed)
 	body     wire.Body
 	data     []byte // owned STREAM chunk payload
 	offset   uint64
@@ -232,6 +233,7 @@ func (s *session) newStreamOp(st *stream, data []byte, offset uint64, fin bool) 
 		kind:     opStream,
 		streamID: st.id,
 		seq:      s.nextOpSeq,
+		opsIdx:   -1,
 		data:     data,
 		offset:   offset,
 		fin:      fin,
@@ -239,7 +241,7 @@ func (s *session) newStreamOp(st *stream, data []byte, offset uint64, fin bool) 
 	s.nextOpSeq++
 	n := len(data)
 	o.releaseBudget = func() { s.releaseSend(st, n) }
-	s.ops = append(s.ops, o)
+	s.addOp(o)
 	st.sendOps = append(st.sendOps, o)
 	return o
 }

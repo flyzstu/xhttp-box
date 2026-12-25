@@ -101,7 +101,13 @@ func (s *session) nextLossAt() (time.Time, bool) {
 		if !rec.inflight || rec.writing || rec.lost || rec.settled {
 			continue
 		}
-		at := rec.at.Add(s.pathRTO(rec.route))
+		deadline := s.pathRTO(rec.route)
+		if rec.route != nil && rec.pn < rec.route.maxAckedPN {
+			if ld := s.pathLossDelay(rec.route); ld < deadline {
+				deadline = ld
+			}
+		}
+		at := rec.at.Add(deadline)
 		if !found || at.Before(best) {
 			best = at
 			found = true
@@ -134,7 +140,7 @@ func (s *session) onTimer() {
 	case timerDatagram:
 		s.purgeExpiredDatagrams(now)
 	case timerLoss:
-		s.detectLoss(now)
+		s.detectLoss(now, true, nil, nil)
 	case timerPing:
 		if !now.Before(s.nextPingAt()) {
 			s.lastPingAt = now
@@ -348,6 +354,9 @@ func (s *session) pickUnqueued(now time.Time) *sendJob {
 }
 
 func (s *session) pickControlUnqueued(now time.Time) *sendJob {
+	if len(s.ops) == s.streamOpCount {
+		return nil
+	}
 	var best *op
 	for _, o := range s.ops {
 		if o.done || o.transient || o.superseded || o.queued || o.kind == opStream || o.kind == opDatagram {
@@ -385,8 +394,12 @@ func (s *session) pickDataUnqueued(now time.Time) *sendJob {
 // frames are gated by CC. Control is preferred but yields after 4 packets;
 // data opportunities alternate between DATAGRAM and STREAM.
 func (s *session) schedule() {
+	burst := maxSendBurst
+	if s.directIO != nil && s.m2 != nil {
+		burst = maxDirectSendBurst
+	}
 	dispatched := false
-	for range maxSendBurst {
+	for range burst {
 		if !s.schedulePass() {
 			break
 		}
@@ -435,7 +448,7 @@ func (s *session) schedulePass() bool {
 		s.dispatchSend(sendJob{op: o, body: body, size: wire.EncodedSize(body), path: target.path, route: route})
 		return true
 	}
-	if s.m2 != nil && len(s.m2.parity) > 0 {
+	if s.m2 != nil && len(s.m2.parity) > 0 && s.pickControlUnqueued(now) == nil {
 		if ok, route, wait := s.allowSend(now, wire.ShardSize); ok {
 			sh := s.m2.parity[0]
 			s.m2.parity = s.m2.parity[1:]
