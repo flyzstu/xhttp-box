@@ -6108,6 +6108,9 @@
                 "brutal"
               ]
             },
+            "brutal_mbps": {
+              "type": "number"
+            },
             "transport": {
               "type": "string"
             },
@@ -10085,6 +10088,9 @@
                 "bbr_quiche",
                 "brutal"
               ]
+            },
+            "brutal_mbps": {
+              "type": "number"
             },
             "transport": {
               "type": "string"

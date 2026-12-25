@@ -19,6 +19,7 @@ import (
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+
 	"github.com/stretchr/testify/require"
 )
 
@@ -27,15 +28,6 @@ type echoHandler struct{}
 func (echoHandler) NewConnectionEx(_ context.Context, c net.Conn, _, _ M.Socksaddr, _ N.CloseHandlerFunc) {
 	defer c.Close()
 	_, _ = bufio.Copy(c, c)
-}
-
-type serverFirstHandler struct {
-	banner []byte
-}
-
-func (h serverFirstHandler) NewConnectionEx(_ context.Context, c net.Conn, _, _ M.Socksaddr, _ N.CloseHandlerFunc) {
-	defer c.Close()
-	_, _ = c.Write(h.banner)
 }
 
 type downloadHandler struct {
@@ -148,28 +140,26 @@ func TestPaddingSchemesAndLargePayloads(t *testing.T) {
 			require.NoError(t, err)
 
 			var wg sync.WaitGroup
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				for {
 					c, err := ln.Accept()
 					if err != nil {
 						return
 					}
-					wg.Add(1)
-					go func() {
-						defer wg.Done()
+					wg.Go(func() {
 						defer c.Close()
 						_ = svc.NewConnection(ctx, c, M.SocksaddrFromNet(c.RemoteAddr()), nil)
-					}()
+					})
 				}
-			}()
+			})
 
 			dialer := tls.Dialer{NetDialer: &net.Dialer{Timeout: 5 * time.Second}, Config: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13}}
 			cli, err := anytls.NewClient(anytls.ClientOptions{
 				Password: "secret",
-				DialOut:  func(ctx context.Context) (net.Conn, error) { return dialer.DialContext(ctx, "tcp4", ln.Addr().String()) },
-				Logger:   logger.NOP(),
+				DialOut: func(ctx context.Context) (net.Conn, error) {
+					return dialer.DialContext(ctx, "tcp4", ln.Addr().String())
+				},
+				Logger: logger.NOP(),
 			})
 			require.NoError(t, err)
 			t.Cleanup(func() {
@@ -206,9 +196,7 @@ func TestDeadIdleSessionTransparentRetry(t *testing.T) {
 	var srvConnsMu sync.Mutex
 	var srvConns []net.Conn
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for {
 			c, err := ln.Accept()
 			if err != nil {
@@ -217,14 +205,12 @@ func TestDeadIdleSessionTransparentRetry(t *testing.T) {
 			srvConnsMu.Lock()
 			srvConns = append(srvConns, c)
 			srvConnsMu.Unlock()
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				defer c.Close()
 				_ = svc.NewConnection(ctx, c, M.SocksaddrFromNet(c.RemoteAddr()), nil)
-			}()
+			})
 		}
-	}()
+	})
 
 	var dials atomic.Int32
 	dialer := tls.Dialer{NetDialer: &net.Dialer{Timeout: 5 * time.Second}, Config: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13}}
@@ -287,28 +273,26 @@ func TestMultiServiceFallbackAndServerSpeaksFirst(t *testing.T) {
 	require.NoError(t, svc.UpdateUsers([]string{"alice"}, []string{"pw-alice"}))
 
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for {
 			c, err := ln.Accept()
 			if err != nil {
 				return
 			}
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				defer c.Close()
 				_ = svc.NewConnection(ctx, c, M.SocksaddrFromNet(c.RemoteAddr()), nil)
-			}()
+			})
 		}
-	}()
+	})
 
 	dialer := tls.Dialer{NetDialer: &net.Dialer{Timeout: 5 * time.Second}, Config: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13}}
 	cli, err := anytls.NewClient(anytls.ClientOptions{
 		Password: "pw-alice",
-		DialOut:  func(ctx context.Context) (net.Conn, error) { return dialer.DialContext(ctx, "tcp4", ln.Addr().String()) },
-		Logger:   logger.NOP(),
+		DialOut: func(ctx context.Context) (net.Conn, error) {
+			return dialer.DialContext(ctx, "tcp4", ln.Addr().String())
+		},
+		Logger: logger.NOP(),
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() {
@@ -345,9 +329,7 @@ func TestMultiServiceFallbackAndServerSpeaksFirst(t *testing.T) {
 	// Concurrent Reset + UpdateUsers stress under -race
 	var stressWg sync.WaitGroup
 	for range 4 {
-		stressWg.Add(1)
-		go func() {
-			defer stressWg.Done()
+		stressWg.Go(func() {
 			for range 8 {
 				c, err := cli.DialContext(ctx, M.ParseSocksaddr("user.invalid:443"))
 				if err != nil {
@@ -358,7 +340,7 @@ func TestMultiServiceFallbackAndServerSpeaksFirst(t *testing.T) {
 				_, _ = io.ReadFull(c, got)
 				_ = c.Close()
 			}
-		}()
+		})
 	}
 	for range 8 {
 		_ = svc.UpdateUsers([]string{"alice"}, []string{"pw-alice"})
@@ -386,9 +368,7 @@ func TestWireEfficiency1MiB(t *testing.T) {
 	var srvCounter, cliCounter *countingConn
 	var mu sync.Mutex
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for {
 			c, err := ln.Accept()
 			if err != nil {
@@ -398,14 +378,12 @@ func TestWireEfficiency1MiB(t *testing.T) {
 			mu.Lock()
 			srvCounter = cc
 			mu.Unlock()
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				defer cc.Close()
 				_ = svc.NewConnection(ctx, cc, M.SocksaddrFromNet(cc.RemoteAddr()), nil)
-			}()
+			})
 		}
-	}()
+	})
 
 	dialer := tls.Dialer{NetDialer: &net.Dialer{Timeout: 5 * time.Second}, Config: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13}}
 	cli, err := anytls.NewClient(anytls.ClientOptions{
@@ -482,28 +460,26 @@ func BenchmarkAnyTLS(b *testing.B) {
 				b.Fatal(err)
 			}
 			var wg sync.WaitGroup
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				for {
 					c, err := ln.Accept()
 					if err != nil {
 						return
 					}
-					wg.Add(1)
-					go func() {
-						defer wg.Done()
+					wg.Go(func() {
 						defer c.Close()
 						_ = svc.NewConnection(ctx, c, M.SocksaddrFromNet(c.RemoteAddr()), nil)
-					}()
+					})
 				}
-			}()
+			})
 
 			dialer := tls.Dialer{NetDialer: &net.Dialer{Timeout: 5 * time.Second}, Config: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13}}
 			cli, err := anytls.NewClient(anytls.ClientOptions{
 				Password: "pw",
-				DialOut:  func(ctx context.Context) (net.Conn, error) { return dialer.DialContext(ctx, "tcp4", ln.Addr().String()) },
-				Logger:   logger.NOP(),
+				DialOut: func(ctx context.Context) (net.Conn, error) {
+					return dialer.DialContext(ctx, "tcp4", ln.Addr().String())
+				},
+				Logger: logger.NOP(),
 			})
 			if err != nil {
 				b.Fatal(err)

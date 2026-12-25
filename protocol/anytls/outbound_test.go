@@ -48,23 +48,19 @@ func TestAnyTLSOutboundReuse(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, svc.UpdateUsers([]string{"test"}, []string{"loopback"}))
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for {
 			c, err := ln.Accept()
 			if err != nil {
 				return
 			}
-			wg.Add(1)
-			go func(conn net.Conn) {
-				defer wg.Done()
-				defer conn.Close()
-				_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
-				_ = svc.NewConnection(ctx, conn, M.SocksaddrFromNet(conn.RemoteAddr()), nil)
-			}(c)
+			wg.Go(func() {
+				defer c.Close()
+				_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+				_ = svc.NewConnection(ctx, c, M.SocksaddrFromNet(c.RemoteAddr()), nil)
+			})
 		}
-	}()
+	})
 	addr := M.SocksaddrFromNet(ln.Addr())
 	var opts option.AnyTLSOutboundOptions
 	opts.Server, opts.ServerPort = addr.Addr.String(), addr.Port
