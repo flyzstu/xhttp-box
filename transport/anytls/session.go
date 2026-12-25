@@ -54,6 +54,8 @@ type session struct {
 
 	client   *Client
 	keepOnce atomic.Bool
+	lastTTFB atomic.Int64 // nanoseconds of last stream open->first-frame latency
+	degraded atomic.Bool
 
 	service          *Service
 	serviceContext   context.Context
@@ -253,6 +255,7 @@ func (s *session) armWatchdog() {
 	}
 	if s.openTimeout == nil {
 		s.openTimeout = time.AfterFunc(streamOpenTimeout, func() {
+			s.degraded.Store(true)
 			s.Close()
 		})
 	} else {
@@ -345,6 +348,24 @@ func (s *session) readLoop() error {
 	}
 }
 
+func (s *session) recordStreamFirstResponse(target *stream) {
+	if !target.markFirstResponse() {
+		return
+	}
+	if !s.isClient || s.client == nil {
+		return
+	}
+	sentNs := target.openSentAt.Load()
+	if sentNs <= 0 {
+		return
+	}
+	ttfb := time.Duration(time.Now().UnixNano() - sentNs)
+	if ttfb > 0 {
+		s.lastTTFB.Store(int64(ttfb))
+		s.client.recordTTFB(ttfb)
+	}
+}
+
 func (s *session) handlePush(streamID uint32, length int) error {
 	if length == 0 {
 		return nil
@@ -355,6 +376,7 @@ func (s *session) handlePush(streamID uint32, length int) error {
 	if target == nil {
 		return s.discard(length)
 	}
+	s.recordStreamFirstResponse(target)
 	options := target.readWaitOptions.Load()
 	buffer := options.NewBufferSize(length)
 	_, err := buffer.ReadFullFrom(s.reader, length)
@@ -401,6 +423,12 @@ func (s *session) handleSYNACK(streamID uint32, length int) error {
 	if !s.isClient {
 		return s.discard(length)
 	}
+	s.streamAccess.RLock()
+	target := s.streams[streamID]
+	s.streamAccess.RUnlock()
+	if target != nil {
+		s.recordStreamFirstResponse(target)
+	}
 	if length == 0 {
 		return nil
 	}
@@ -410,9 +438,6 @@ func (s *session) handleSYNACK(streamID uint32, length int) error {
 	}
 	message := string(buffer.Bytes())
 	buffer.Release()
-	s.streamAccess.RLock()
-	target := s.streams[streamID]
-	s.streamAccess.RUnlock()
 	if target != nil {
 		target.closeWithError(E.New("anytls: remote: ", message))
 	}
@@ -429,6 +454,7 @@ func (s *session) handleFIN(streamID uint32, length int) error {
 	delete(s.streams, streamID)
 	s.streamAccess.Unlock()
 	if target != nil {
+		s.recordStreamFirstResponse(target)
 		target.closeByPeer()
 	}
 	return nil
@@ -585,6 +611,7 @@ func (s *session) writeRequest(target *stream, request *buf.Buffer, limit *pipe.
 		request.Release()
 		return err
 	}
+	target.openSentAt.Store(time.Now().UnixNano())
 	s.armOpenTimeout(target.id.Load())
 	err = s.writeLocked(request)
 	s.unlockWrite()

@@ -46,10 +46,17 @@ const (
 	defaultIdleSessionCheckInterval = 30 * time.Second
 	defaultIdleSessionTimeout       = 30 * time.Second
 	minimumIdleSessionInterval      = 5 * time.Second
-	streamOpenTimeout               = 5 * time.Second
+	streamOpenTimeout               = 2500 * time.Millisecond
 	controlFrameWriteTimeout        = 5 * time.Second
 	maxIdleSessionAge               = 10 * time.Minute
-	idleHeartbeatInterval           = 45 * time.Second
+	idleHeartbeatInterval           = 20 * time.Second
+
+	defaultHedgedDialDelay   = 400 * time.Millisecond
+	prewarmFailureCooldown   = 5 * time.Second
+	maxConcurrentPrewarms    = 2
+	slowSessionMinThreshold  = 1500 * time.Millisecond
+	slowSessionEWMAMultipler = 3
+	maxRetryReplayBytes      = 4096
 )
 
 var (

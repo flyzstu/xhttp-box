@@ -436,6 +436,261 @@ func TestWireEfficiency1MiB(t *testing.T) {
 	}
 }
 
+func TestHedgedDialStalledAndFastFail(t *testing.T) {
+	cert, roots := newTestTLS(t)
+	ln, err := tls.Listen("tcp4", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+
+	svc, err := anytls.NewService("secret", anytls.ServiceOptions{
+		PaddingScheme: []byte("stop=0"),
+		Handler:       echoHandler{},
+		Logger:        logger.NOP(),
+	})
+	require.NoError(t, err)
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			wg.Go(func() {
+				defer c.Close()
+				_ = svc.NewConnection(ctx, c, M.SocksaddrFromNet(c.RemoteAddr()), nil)
+			})
+		}
+	})
+	t.Cleanup(func() {
+		cancel()
+		ln.Close()
+		wg.Wait()
+	})
+
+	dialer := tls.Dialer{NetDialer: &net.Dialer{Timeout: 5 * time.Second}, Config: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13}}
+
+	t.Run("stalled_first_attempt_hedged", func(t *testing.T) {
+		var attempts atomic.Int32
+		var firstCanceled atomic.Bool
+		cli, err := anytls.NewClient(anytls.ClientOptions{
+			Password:        "secret",
+			HedgedDialDelay: 60 * time.Millisecond,
+			DialOut: func(dctx context.Context) (net.Conn, error) {
+				n := attempts.Add(1)
+				if n == 1 {
+					select {
+					case <-dctx.Done():
+						firstCanceled.Store(true)
+						return nil, dctx.Err()
+					case <-time.After(2 * time.Second):
+					}
+				}
+				return dialer.DialContext(dctx, "tcp4", ln.Addr().String())
+			},
+			Logger: logger.NOP(),
+		})
+		require.NoError(t, err)
+		defer cli.Close()
+
+		start := time.Now()
+		c, err := cli.DialContext(ctx, M.ParseSocksaddr("echo.invalid:443"))
+		require.NoError(t, err)
+		require.Less(t, time.Since(start), 500*time.Millisecond)
+		require.NoError(t, exchangeConcurrent(c, []byte("hedged-ok"), make([]byte, 9)))
+		require.NoError(t, c.Close())
+		require.Eventually(t, firstCanceled.Load, time.Second, 5*time.Millisecond)
+		require.Equal(t, int32(2), attempts.Load())
+	})
+
+	t.Run("fast_fail_immediate_retry", func(t *testing.T) {
+		var attempts atomic.Int32
+		cli, err := anytls.NewClient(anytls.ClientOptions{
+			Password:        "secret",
+			HedgedDialDelay: 2 * time.Second,
+			DialOut: func(dctx context.Context) (net.Conn, error) {
+				if attempts.Add(1) == 1 {
+					return nil, io.EOF
+				}
+				return dialer.DialContext(dctx, "tcp4", ln.Addr().String())
+			},
+			Logger: logger.NOP(),
+		})
+		require.NoError(t, err)
+		defer cli.Close()
+
+		start := time.Now()
+		c, err := cli.DialContext(ctx, M.ParseSocksaddr("echo.invalid:443"))
+		require.NoError(t, err)
+		require.Less(t, time.Since(start), 500*time.Millisecond)
+		require.NoError(t, exchangeConcurrent(c, []byte("retry-ok"), make([]byte, 8)))
+		require.NoError(t, c.Close())
+		require.Equal(t, int32(2), attempts.Load())
+	})
+}
+
+// dropSecondStreamHandler closes the underlying server TCP connection the
+// moment the second stream arrives on the first session, simulating a silent
+// half-dead idle connection where client Write succeeded into local socket
+// buffers but the peer resets before sending any response bytes.
+type dropSecondStreamHandler struct {
+	streamCount atomic.Int32
+	dropConn    func()
+}
+
+func (h *dropSecondStreamHandler) NewConnectionEx(_ context.Context, c net.Conn, _, _ M.Socksaddr, _ N.CloseHandlerFunc) {
+	if h.streamCount.Add(1) == 2 {
+		h.dropConn()
+		_ = c.Close()
+		return
+	}
+	defer c.Close()
+	_, _ = bufio.Copy(c, c)
+}
+
+func TestReusedStreamPreFirstByteRetryAfterWrite(t *testing.T) {
+	cert, roots := newTestTLS(t)
+	ln, err := tls.Listen("tcp4", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+
+	var firstSrvConn atomic.Pointer[net.Conn]
+	handler := &dropSecondStreamHandler{
+		dropConn: func() {
+			if p := firstSrvConn.Load(); p != nil {
+				_ = (*p).Close()
+			}
+		},
+	}
+	svc, err := anytls.NewService("secret", anytls.ServiceOptions{
+		PaddingScheme: []byte("stop=0"),
+		Handler:       handler,
+		Logger:        logger.NOP(),
+	})
+	require.NoError(t, err)
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			firstSrvConn.CompareAndSwap(nil, &c)
+			wg.Go(func() {
+				defer c.Close()
+				_ = svc.NewConnection(ctx, c, M.SocksaddrFromNet(c.RemoteAddr()), nil)
+			})
+		}
+	})
+
+	var dials atomic.Int32
+	dialer := tls.Dialer{NetDialer: &net.Dialer{Timeout: 5 * time.Second}, Config: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13}}
+	cli, err := anytls.NewClient(anytls.ClientOptions{
+		Password: "secret",
+		DialOut: func(dctx context.Context) (net.Conn, error) {
+			c, err := dialer.DialContext(dctx, "tcp4", ln.Addr().String())
+			if err == nil {
+				dials.Add(1)
+			}
+			return c, err
+		},
+		Logger: logger.NOP(),
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		cancel()
+		ln.Close()
+		_ = cli.Close()
+		wg.Wait()
+	})
+
+	// Stream 1 warms session 1 and returns it to idle pool.
+	c1, err := cli.DialContext(ctx, M.ParseSocksaddr("echo.invalid:443"))
+	require.NoError(t, err)
+	require.NoError(t, exchangeConcurrent(c1, []byte("warm1"), make([]byte, 5)))
+	require.NoError(t, c1.Close())
+	require.Equal(t, int32(1), dials.Load())
+
+	// Stream 2 reuses session 1. Write succeeds locally, then server drops the
+	// TCP connection before replying. Read must transparently replay on session 2.
+	c2, err := cli.DialContext(ctx, M.ParseSocksaddr("echo.invalid:443"))
+	require.NoError(t, err)
+	require.NoError(t, c2.SetDeadline(time.Now().Add(5*time.Second)))
+	msg := []byte("replay-after-write-reset")
+	n, err := c2.Write(msg)
+	require.NoError(t, err)
+	require.Equal(t, len(msg), n)
+	got := make([]byte, len(msg))
+	_, err = io.ReadFull(c2, got)
+	require.NoError(t, err)
+	require.Equal(t, msg, got)
+	require.NoError(t, c2.Close())
+	require.Equal(t, int32(2), dials.Load())
+}
+
+func TestMinIdleSessionActivePrewarm(t *testing.T) {
+	cert, roots := newTestTLS(t)
+	ln, err := tls.Listen("tcp4", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+
+	svc, err := anytls.NewService("secret", anytls.ServiceOptions{
+		PaddingScheme: []byte("stop=0"),
+		Handler:       echoHandler{},
+		Logger:        logger.NOP(),
+	})
+	require.NoError(t, err)
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			wg.Go(func() {
+				defer c.Close()
+				_ = svc.NewConnection(ctx, c, M.SocksaddrFromNet(c.RemoteAddr()), nil)
+			})
+		}
+	})
+
+	var dials atomic.Int32
+	dialer := tls.Dialer{NetDialer: &net.Dialer{Timeout: 5 * time.Second}, Config: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13}}
+	cli, err := anytls.NewClient(anytls.ClientOptions{
+		Password:       "secret",
+		MinIdleSession: 2,
+		DialOut: func(dctx context.Context) (net.Conn, error) {
+			c, err := dialer.DialContext(dctx, "tcp4", ln.Addr().String())
+			if err == nil {
+				dials.Add(1)
+			}
+			return c, err
+		},
+		Logger: logger.NOP(),
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		cancel()
+		ln.Close()
+		_ = cli.Close()
+		wg.Wait()
+	})
+
+	c1, err := cli.DialContext(ctx, M.ParseSocksaddr("echo.invalid:443"))
+	require.NoError(t, err)
+	require.NoError(t, exchangeConcurrent(c1, []byte("seed"), make([]byte, 4)))
+	require.NoError(t, c1.Close())
+
+	// Taking the sole idle session should trigger background prewarming up to MinIdleSession=2.
+	c2, err := cli.DialContext(ctx, M.ParseSocksaddr("echo.invalid:443"))
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return dials.Load() >= 3 }, 2*time.Second, 10*time.Millisecond)
+	require.NoError(t, exchangeConcurrent(c2, []byte("hot"), make([]byte, 3)))
+	require.NoError(t, c2.Close())
+}
+
 func BenchmarkAnyTLS(b *testing.B) {
 	cert, roots := newTestTLS(b)
 	stop0 := []byte("stop=0")

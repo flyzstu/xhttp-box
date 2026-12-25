@@ -47,6 +47,12 @@ type stream struct {
 	writeAccess     sync.Mutex
 	handshakeAccess sync.Mutex
 	handshakeDone   atomic.Bool
+	openSentAt      atomic.Int64
+	firstByteRecv   atomic.Bool
+	retryDisarmed   atomic.Bool
+	retryNeeded     atomic.Bool
+	retryAccess     sync.Mutex
+	retryPayload    []byte
 
 	userClosed atomic.Bool
 	reportOnce sync.Once
@@ -121,6 +127,100 @@ func (s *stream) push(buffer *buf.Buffer) {
 	}
 }
 
+func (s *stream) markFirstResponse() bool {
+	if !s.firstByteRecv.CompareAndSwap(false, true) {
+		return false
+	}
+	s.retryAccess.Lock()
+	s.retryPayload = nil
+	s.retryAccess.Unlock()
+	return true
+}
+
+func (s *stream) disarmRetry() {
+	if s.retryDisarmed.Swap(true) {
+		return
+	}
+	s.retryAccess.Lock()
+	s.retryPayload = nil
+	s.retryAccess.Unlock()
+}
+
+func (s *stream) saveRetryPayload(payload []byte) {
+	if !s.reused.Load() || len(payload) > maxRetryReplayBytes {
+		s.disarmRetry()
+		return
+	}
+	var cp []byte
+	if len(payload) > 0 {
+		cp = make([]byte, len(payload))
+		copy(cp, payload)
+	}
+	s.retryAccess.Lock()
+	if !s.firstByteRecv.Load() && !s.retryDisarmed.Load() {
+		s.retryPayload = cp
+	}
+	s.retryAccess.Unlock()
+}
+
+func (s *stream) retryAfterWrite(limit *pipe.Deadline) error {
+	s.handshakeAccess.Lock()
+	defer s.handshakeAccess.Unlock()
+	if s.userClosed.Load() {
+		return net.ErrClosed
+	}
+	if s.firstByteRecv.Load() {
+		return nil
+	}
+	if !s.reused.Load() || s.retryDisarmed.Load() {
+		return net.ErrClosed
+	}
+	s.retryAccess.Lock()
+	payload := s.retryPayload
+	s.retryPayload = nil
+	s.retryAccess.Unlock()
+	s.retryDisarmed.Store(true)
+
+	sess := s.sess()
+	if sess == nil || sess.client == nil {
+		return net.ErrClosed
+	}
+	keepOnce := sess.keepOnce.Load()
+	sess.detachStream(s.id.Load())
+	sess.Close()
+
+	retryCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	fresh, dialErr := sess.client.createSession(retryCtx)
+	cancel()
+	if dialErr != nil {
+		s.closeWithError(dialErr)
+		return dialErr
+	}
+	if s.userClosed.Load() {
+		fresh.Close()
+		return net.ErrClosed
+	}
+	if keepOnce {
+		fresh.keepOnce.Store(true)
+	}
+	if _, attachErr := fresh.attachStream(s); attachErr != nil {
+		fresh.Close()
+		s.closeWithError(attachErr)
+		return attachErr
+	}
+	request, buildErr := s.buildRequestBuffer(fresh, payload)
+	if buildErr != nil {
+		fresh.Close()
+		s.closeWithError(buildErr)
+		return buildErr
+	}
+	if err := fresh.writeRequest(s, request, limit); err != nil {
+		s.closeWithError(err)
+		return err
+	}
+	return nil
+}
+
 func (s *stream) waitReadLocked() (*buf.Buffer, error) {
 	for {
 		if s.readCount > 0 {
@@ -138,6 +238,21 @@ func (s *stream) waitReadLocked() (*buf.Buffer, error) {
 				}
 			}
 			return buffer, nil
+		}
+		if s.retryNeeded.CompareAndSwap(true, false) {
+			s.readAccess.Unlock()
+			var limit *pipe.Deadline
+			if s.readDeadlineSet.Load() {
+				limit = s.ensureReadDeadline()
+			} else {
+				limit = &s.writeDeadline
+			}
+			err := s.retryAfterWrite(limit)
+			s.readAccess.Lock()
+			if err != nil {
+				return nil, err
+			}
+			continue
 		}
 		if s.readEnd {
 			return nil, s.readErr
@@ -258,6 +373,9 @@ func (s *stream) writeHandshakeLocked(payload []byte, limit *pipe.Deadline) erro
 		if err != nil {
 			return err
 		}
+		// Save replay payload before writeRequest so a concurrent peer RST
+		// right after writeRequest sees the payload ready.
+		s.saveRetryPayload(payload)
 		err = sess.writeRequest(s, request, limit)
 	}
 	if err != nil && s.reused.Load() && sess.client != nil && !s.userClosed.Load() && !errors.Is(err, os.ErrDeadlineExceeded) {
@@ -296,6 +414,15 @@ func (s *stream) writeHandshakeLocked(payload []byte, limit *pipe.Deadline) erro
 		return err
 	}
 	s.handshakeDone.Store(true)
+	if !s.reused.Load() {
+		s.disarmRetry()
+	} else if s.sess().IsClosed() && !s.firstByteRecv.Load() && !s.retryDisarmed.Load() && !s.userClosed.Load() {
+		s.retryNeeded.Store(true)
+		select {
+		case s.readSignal <- struct{}{}:
+		default:
+		}
+	}
 	return nil
 }
 
@@ -433,6 +560,7 @@ func (s *stream) Write(p []byte) (int, error) {
 			if firstLen == len(p) {
 				return firstLen, nil
 			}
+			s.disarmRetry()
 			s.writeAccess.Lock()
 			defer s.writeAccess.Unlock()
 			n, werr := s.sess().writeData(s, p[firstLen:])
@@ -440,6 +568,7 @@ func (s *stream) Write(p []byte) (int, error) {
 		}
 		s.handshakeAccess.Unlock()
 	}
+	s.disarmRetry()
 	s.writeAccess.Lock()
 	defer s.writeAccess.Unlock()
 	return s.sess().writeData(s, p)
@@ -467,6 +596,7 @@ func (s *stream) WriteBuffer(buffer *buf.Buffer) error {
 				buffer.Release()
 				return nil
 			}
+			s.disarmRetry()
 			buffer.Advance(firstLen)
 			s.writeAccess.Lock()
 			defer s.writeAccess.Unlock()
@@ -474,6 +604,7 @@ func (s *stream) WriteBuffer(buffer *buf.Buffer) error {
 		}
 		s.handshakeAccess.Unlock()
 	}
+	s.disarmRetry()
 	s.writeAccess.Lock()
 	defer s.writeAccess.Unlock()
 	return s.writeBufferLocked(buffer)
@@ -521,14 +652,25 @@ func (s *stream) closeByPeer() {
 }
 
 // closeBySession is invoked when the underlying session tears down. For a reused
-// stream that has not yet completed its lazy handshake, we leave stream.done open
-// so the caller's first Read/Write transparently retries on a fresh session.
+// stream that has not yet completed its lazy handshake or has not yet received
+// any response frame from the peer (with a replayable first payload), we keep
+// stream.done open so Read/Write transparently retries once on a fresh session.
 func (s *stream) closeBySession(owner *session) {
 	if s.sess() != owner {
 		return
 	}
-	if s.reused.Load() && !s.handshakeDone.Load() && !s.userClosed.Load() {
-		return
+	if s.reused.Load() && !s.userClosed.Load() {
+		if !s.handshakeDone.Load() {
+			return
+		}
+		if !s.firstByteRecv.Load() && !s.retryDisarmed.Load() {
+			s.retryNeeded.Store(true)
+			select {
+			case s.readSignal <- struct{}{}:
+			default:
+			}
+			return
+		}
 	}
 	s.closeWithError(net.ErrClosed)
 }

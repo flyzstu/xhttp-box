@@ -35,7 +35,12 @@ type ClientOptions struct {
 	IdleSessionTimeout       time.Duration
 	MinIdleSession           int
 	DisableReuse             bool
-	Logger                   logger.ContextLogger
+	// HedgedDialDelay starts a second concurrent dial when the first dial
+	// does not complete within this duration (or immediately if the first
+	// dial fails fast with a transport error). Zero uses defaultHedgedDialDelay
+	// (400ms); negative disables hedged dialing.
+	HedgedDialDelay time.Duration
+	Logger          logger.ContextLogger
 }
 
 type Client struct {
@@ -49,15 +54,21 @@ type Client struct {
 	idleTimeout       time.Duration
 	minIdleSession    int
 	disableReuse      bool
+	hedgedDialDelay   time.Duration
 	closeIdle         atomic.Bool
+	ewmaTTFB          atomic.Int64 // nanoseconds; 0 until first sample
 
-	access    sync.Mutex
-	closed    bool
-	sessions  map[*session]struct{}
-	idleHead  *session
-	idleTail  *session
-	idleCount int
-	idleTimer *time.Timer
+	access          sync.Mutex
+	closed          bool
+	closeCtx        context.Context
+	closeCancel     context.CancelFunc
+	sessions        map[*session]struct{}
+	idleHead        *session
+	idleTail        *session
+	idleCount       int
+	warming         int
+	lastPrewarmFail time.Time
+	idleTimer       *time.Timer
 }
 
 func NewClient(options ClientOptions) (*Client, error) {
@@ -65,6 +76,11 @@ func NewClient(options ClientOptions) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	hedgedDelay := options.HedgedDialDelay
+	if hedgedDelay == 0 {
+		hedgedDelay = defaultHedgedDialDelay
+	}
+	closeCtx, closeCancel := context.WithCancel(context.Background())
 	client := &Client{
 		password:          sha256.Sum256([]byte(options.Password)),
 		clientMetadata:    options.ClientMetadata,
@@ -74,6 +90,9 @@ func NewClient(options ClientOptions) (*Client, error) {
 		idleTimeout:       options.IdleSessionTimeout,
 		minIdleSession:    options.MinIdleSession,
 		disableReuse:      options.DisableReuse,
+		hedgedDialDelay:   hedgedDelay,
+		closeCtx:          closeCtx,
+		closeCancel:       closeCancel,
 		sessions:          make(map[*session]struct{}),
 	}
 	if client.logger == nil {
@@ -136,7 +155,7 @@ func (c *Client) createSession(ctx context.Context) (*session, error) {
 	if closed {
 		return nil, net.ErrClosed
 	}
-	conn, err := c.dialOut(ctx)
+	conn, err := c.dialOutHedged(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -179,6 +198,176 @@ func (c *Client) createSession(ctx context.Context) (*session, error) {
 		}
 	}()
 	return created, nil
+}
+
+// dialOutHedged races a second outbound dial when the first attempt stalls
+// past hedgedDialDelay (e.g. lost TCP SYN) or fails fast (e.g. middlebox RST),
+// cancelling and closing the slower attempt so connections never leak.
+func (c *Client) dialOutHedged(ctx context.Context) (net.Conn, error) {
+	if c.hedgedDialDelay < 0 {
+		return c.dialOut(ctx)
+	}
+	type dialOutcome struct {
+		conn net.Conn
+		err  error
+	}
+	dialCtx, cancel := context.WithCancel(ctx)
+	results := make(chan dialOutcome, 2)
+	startAttempt := func() {
+		go func() {
+			conn, err := c.dialOut(dialCtx)
+			if err == nil && dialCtx.Err() != nil {
+				_ = conn.Close()
+				err = dialCtx.Err()
+				conn = nil
+			}
+			results <- dialOutcome{conn: conn, err: err}
+		}()
+	}
+
+	startAttempt()
+	timer := time.NewTimer(c.hedgedDialDelay)
+	defer timer.Stop()
+
+	secondStarted := false
+	var firstErr error
+	pending := 1
+	for pending > 0 {
+		var timerCh <-chan time.Time
+		if !secondStarted {
+			timerCh = timer.C
+		}
+		select {
+		case res := <-results:
+			pending--
+			if res.err == nil {
+				cancel()
+				if pending > 0 {
+					go func() {
+						late := <-results
+						if late.conn != nil {
+							_ = late.conn.Close()
+						}
+					}()
+				}
+				return res.conn, nil
+			}
+			if firstErr == nil {
+				firstErr = res.err
+			}
+			if !secondStarted && ctx.Err() == nil {
+				// First dial failed fast (e.g. RST); immediately retry once.
+				secondStarted = true
+				timer.Stop()
+				pending++
+				startAttempt()
+			}
+		case <-timerCh:
+			secondStarted = true
+			if ctx.Err() == nil {
+				pending++
+				startAttempt()
+			}
+		case <-ctx.Done():
+			cancel()
+			go func(rem int) {
+				for range rem {
+					late := <-results
+					if late.conn != nil {
+						_ = late.conn.Close()
+					}
+				}
+			}(pending)
+			return nil, ctx.Err()
+		}
+	}
+	cancel()
+	return nil, firstErr
+}
+
+func (c *Client) recordTTFB(sample time.Duration) {
+	if sample <= 0 {
+		return
+	}
+	ns := sample.Nanoseconds()
+	for {
+		cur := c.ewmaTTFB.Load()
+		var next int64
+		if cur == 0 {
+			next = ns
+		} else {
+			next = (cur*7 + ns) / 8
+		}
+		if c.ewmaTTFB.CompareAndSwap(cur, next) {
+			return
+		}
+	}
+}
+
+func (c *Client) isSlowSession(s *session) bool {
+	if s.degraded.Load() {
+		return true
+	}
+	last := time.Duration(s.lastTTFB.Load())
+	if last < slowSessionMinThreshold {
+		return false
+	}
+	ewma := time.Duration(c.ewmaTTFB.Load())
+	if ewma <= 0 {
+		return false
+	}
+	return last > ewma*slowSessionEWMAMultipler
+}
+
+// maybePrewarmLocked starts bounded background session prewarming when
+// MinIdleSession is configured and the idle pool dips below target.
+func (c *Client) maybePrewarmLocked() {
+	if c.closed || c.disableReuse || c.minIdleSession <= 0 || c.closeIdle.Load() {
+		return
+	}
+	if !c.lastPrewarmFail.IsZero() && time.Since(c.lastPrewarmFail) < prewarmFailureCooldown {
+		return
+	}
+	needed := c.minIdleSession - (c.idleCount + c.warming)
+	if needed <= 0 {
+		return
+	}
+	budget := maxConcurrentPrewarms - c.warming
+	if budget <= 0 {
+		return
+	}
+	toStart := min(needed, budget)
+	c.warming += toStart
+	for range toStart {
+		go c.prewarmOne()
+	}
+}
+
+func (c *Client) prewarmOne() {
+	ctx, cancel := context.WithTimeout(c.closeCtx, 10*time.Second)
+	created, err := c.createSession(ctx)
+	cancel()
+	c.access.Lock()
+	c.warming--
+	if err != nil {
+		c.lastPrewarmFail = time.Now()
+		c.access.Unlock()
+		return
+	}
+	if c.closed || c.disableReuse || c.closeIdle.Load() || created.IsClosed() {
+		delete(c.sessions, created)
+		c.access.Unlock()
+		created.Close()
+		return
+	}
+	now := time.Now()
+	created.idleSince = now
+	created.lastHeart = now
+	c.pushIdleFrontLocked(created)
+	if c.idleTimer == nil {
+		c.idleTimer = time.AfterFunc(c.idleCheckInterval, c.cleanupIdleSessions)
+	}
+	c.access.Unlock()
 }
 
 // pushIdleFrontLocked inserts s at the front (most recently used) of the intrusive idle list.
@@ -232,6 +421,7 @@ func (c *Client) takeIdleSession() *session {
 			delete(c.sessions, idle)
 			continue
 		}
+		c.maybePrewarmLocked()
 		return idle
 	}
 	return nil
@@ -240,6 +430,13 @@ func (c *Client) takeIdleSession() *session {
 func (c *Client) releaseSession(released *session) {
 	if c.disableReuse {
 		released.Close()
+		return
+	}
+	if c.isSlowSession(released) {
+		released.Close()
+		c.access.Lock()
+		c.maybePrewarmLocked()
+		c.access.Unlock()
 		return
 	}
 	c.access.Lock()
@@ -373,6 +570,7 @@ func (c *Client) cleanupIdleSessions() {
 	} else {
 		c.idleTimer = nil
 	}
+	c.maybePrewarmLocked()
 	c.access.Unlock()
 
 	for _, idle := range expired {
@@ -390,6 +588,7 @@ func (c *Client) Close() error {
 		return nil
 	}
 	c.closed = true
+	c.closeCancel()
 	if c.idleTimer != nil {
 		c.idleTimer.Stop()
 		c.idleTimer = nil
